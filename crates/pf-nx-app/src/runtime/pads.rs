@@ -7,7 +7,7 @@ use std::time::Instant;
 use pf_client_core::menu_nav::{MenuEvent, MenuNav, MenuSample};
 use pf_client_core::overlay_actions::{OverlayConfig, SlotId};
 use pf_client_core::ring::RingCommand;
-use pf_client_core::shortcuts::{Action, Binding, Device, Engine, Event, Out, Phase, Shortcuts};
+use pf_client_core::shortcuts::{Action, Binding, Device, Engine, Event, Out, Phase, Shortcuts, TAP_PRESS};
 use pf_console_ui::PadTestState;
 use punktfunk_core::input::{gamepad, key_vk, InputEvent, InputKind};
 
@@ -69,11 +69,22 @@ struct Slot {
     engine: Engine,
 }
 
-/// Per-slot state across samples, and the shortcuts every slot's engine runs.
+/// One edge of a synthetic tap, due at `at`.
+#[derive(Clone, Copy, Debug)]
+struct TapEdge {
+    at: Instant,
+    pad: u8,
+    bit: u32,
+    down: bool,
+}
+
+/// Per-slot state across samples, the shortcuts every slot's engine runs, and the edges of the
+/// dial's button taps still to go out.
 pub struct PadRouter {
     slots: [Option<Slot>; SLOTS],
     bindings: Vec<Binding>,
     keys: Vec<(String, Vec<u8>)>,
+    taps: Vec<TapEdge>,
 }
 
 impl PadRouter {
@@ -99,6 +110,55 @@ impl PadRouter {
             slots: Default::default(),
             bindings,
             keys,
+            taps: Vec::new(),
+        }
+    }
+
+    /// The dial's Guide or Quick Access: a tap of `bit` on the first pad the host has, as the
+    /// desktop client taps it. Quick Access is `MISC1` where the host's pad has that button and
+    /// Steam's Guide + A chord elsewhere; `quick_access` answers for the pad's kind. Each press
+    /// goes out [`TAP_PRESS`] after the one before and every release together, last pressed
+    /// first: the host folds edges sent at once into one state, so a press and its release in
+    /// one batch would never be seen. Nothing goes out with no pad plugged in.
+    pub fn tap(&mut self, bit: u32, now: Instant, quick_access: impl FnOnce(PadKind) -> bool) -> Option<u8> {
+        let (index, slot) = (self.slots.iter().enumerate()).find_map(|(i, s)| Some((i, s.as_ref()?)))?;
+        let pad = index as u8;
+        let presses: &[u32] = if bit == gamepad::BTN_MISC1 {
+            gamepad::quick_access_presses(quick_access(slot.last.kind))
+        } else {
+            &[bit]
+        };
+        let edge = |bit, down, after| TapEdge {
+            at: now + after,
+            pad,
+            bit,
+            down,
+        };
+        let up = TAP_PRESS * presses.len() as u32;
+        (self.taps).extend(presses.iter().zip(0u32..).map(|(&b, i)| edge(b, true, TAP_PRESS * i)));
+        (self.taps).extend(presses.iter().rev().map(|&b| edge(b, false, up)));
+        Some(pad)
+    }
+
+    /// The tap edges due by `now`, in the order they were queued.
+    fn due_taps(&mut self, now: Instant, wire: &mut Vec<InputEvent>) {
+        self.taps.retain(|e| {
+            let due = e.at <= now;
+            if due {
+                wire.push(bit_event(e.bit, e.down, e.pad));
+            }
+            !due
+        });
+    }
+
+    /// The pads go away or change: a tap's presses not yet sent are dropped and its releases go
+    /// out now, so the host holds nothing a tap pressed.
+    fn flush_taps(&mut self, wire: &mut Vec<InputEvent>) {
+        let unsent: Vec<(u8, u32)> = (self.taps.iter()).filter(|e| e.down).map(|e| (e.pad, e.bit)).collect();
+        for e in self.taps.drain(..) {
+            if !e.down && !unsent.contains(&(e.pad, e.bit)) {
+                wire.push(bit_event(e.bit, false, e.pad));
+            }
         }
     }
 
@@ -113,6 +173,7 @@ impl PadRouter {
         wire: &mut Vec<InputEvent>,
         routed: &mut Vec<Routed>,
     ) {
+        self.due_taps(now, wire);
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let pad = index as u8;
             let Some(sample) = batch.iter().find(|s| usize::from(s.slot) == index) else {
@@ -162,6 +223,7 @@ impl PadRouter {
     /// type, for this stream only. The slots stay, so a button held through it is not pressed
     /// again: the A that picked the type would pick the next one, a frame later, until let go.
     pub fn replug_all(&mut self, kind: GamepadType, wire: &mut Vec<InputEvent>) {
+        self.flush_taps(wire);
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if let Some(slot) = slot {
                 let pad = index as u8;
@@ -175,6 +237,7 @@ impl PadRouter {
     /// Lets go of everything the host holds and forgets the pads, so the next step re-declares
     /// them. For focus loss and every way out of a stream.
     pub fn release_all(&mut self, wire: &mut Vec<InputEvent>) {
+        self.flush_taps(wire);
         for (index, slot) in self.slots.iter_mut().enumerate() {
             if let Some(mut gone) = slot.take() {
                 gone.let_go(index as u8, &self.keys, wire);
@@ -587,6 +650,88 @@ mod tests {
         assert_eq!(wire, [bit_event(gamepad::BTN_A, true, 0)]);
         let (wire, _) = step(&mut r, &[pad(gamepad::BTN_A)], t, false);
         assert!(wire.is_empty(), "a held button is not re-sent");
+    }
+
+    #[test]
+    fn the_dials_guide_presses_then_lets_go_apart() {
+        let mut r = router();
+        let t = Instant::now();
+        step(&mut r, &[pad(0)], t, false);
+        assert_eq!(
+            r.tap(gamepad::BTN_GUIDE, t, |_| unreachable!("Guide asks nothing")),
+            Some(0)
+        );
+        let (wire, _) = step(&mut r, &[pad(0)], t, true);
+        assert_eq!(
+            wire,
+            [bit_event(gamepad::BTN_GUIDE, true, 0)],
+            "goes out with the dial up"
+        );
+        let (wire, _) = step(&mut r, &[pad(0)], t + TAP_PRESS / 2, true);
+        assert!(wire.is_empty(), "held for a while");
+        let (wire, _) = step(&mut r, &[pad(0)], t + TAP_PRESS, false);
+        assert_eq!(wire, [bit_event(gamepad::BTN_GUIDE, false, 0)]);
+        let (wire, _) = step(&mut r, &[pad(0)], t + TAP_PRESS * 4, false);
+        assert!(wire.is_empty(), "once");
+    }
+
+    #[test]
+    fn quick_access_is_its_button_or_steams_chord() {
+        let t = Instant::now();
+        let mut r = router();
+        step(&mut r, &[pad(0)], t, false);
+        r.tap(gamepad::BTN_MISC1, t, |kind| {
+            assert_eq!(kind, PadKind::JoyConPair);
+            true
+        });
+        let (wire, _) = step(&mut r, &[pad(0)], t, false);
+        assert_eq!(wire, [bit_event(gamepad::BTN_MISC1, true, 0)]);
+        let (wire, _) = step(&mut r, &[pad(0)], t + TAP_PRESS, false);
+        assert_eq!(wire, [bit_event(gamepad::BTN_MISC1, false, 0)]);
+
+        let mut r = router();
+        step(&mut r, &[pad(0)], t, false);
+        r.tap(gamepad::BTN_MISC1, t, |_| false);
+        let (wire, _) = step(&mut r, &[pad(0)], t, false);
+        assert_eq!(wire, [bit_event(gamepad::BTN_GUIDE, true, 0)]);
+        let (wire, _) = step(&mut r, &[pad(0)], t + TAP_PRESS, false);
+        assert_eq!(wire, [bit_event(gamepad::BTN_A, true, 0)], "A once Guide is held");
+        let (wire, _) = step(&mut r, &[pad(0)], t + TAP_PRESS * 2, false);
+        assert_eq!(
+            wire,
+            [
+                bit_event(gamepad::BTN_A, false, 0),
+                bit_event(gamepad::BTN_GUIDE, false, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_tap_goes_to_the_first_pad_and_needs_one() {
+        let t = Instant::now();
+        let mut r = router();
+        assert_eq!(r.tap(gamepad::BTN_GUIDE, t, |_| false), None);
+        let (wire, _) = step(&mut r, &[], t, false);
+        assert!(wire.is_empty());
+        let second = PadSample { slot: 2, ..pad(0) };
+        step(&mut r, &[second], t, false);
+        assert_eq!(r.tap(gamepad::BTN_GUIDE, t, |_| false), Some(2));
+        let (wire, _) = step(&mut r, &[second], t, false);
+        assert_eq!(wire, [bit_event(gamepad::BTN_GUIDE, true, 2)]);
+    }
+
+    #[test]
+    fn letting_go_mid_tap_releases_only_what_went_out() {
+        let t = Instant::now();
+        let mut r = router();
+        step(&mut r, &[pad(0)], t, false);
+        r.tap(gamepad::BTN_MISC1, t, |_| false);
+        step(&mut r, &[pad(0)], t, false);
+        let mut wire = Vec::new();
+        r.release_all(&mut wire);
+        assert_eq!(wire, [bit_event(gamepad::BTN_GUIDE, false, 0)], "A never went down");
+        let (wire, _) = step(&mut r, &[], t + TAP_PRESS * 4, false);
+        assert!(wire.is_empty(), "nothing left queued");
     }
 
     #[test]
