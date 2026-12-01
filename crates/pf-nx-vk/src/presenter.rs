@@ -581,6 +581,7 @@ impl Display for Presenter {
             gpu_us,
             ..FrameReport::default()
         };
+        let mut latches = None;
         if self.stream.is_some() {
             // The frame latches at the vblank after the one waited for. Without one, or after an
             // acquire that blocked, at the vblank a refresh from here.
@@ -593,6 +594,7 @@ impl Display for Presenter {
                 }
                 None => Instant::now() + period,
             };
+            latches = Some(latch);
             if let Some(picture) = self.slot.take(latch) {
                 if let Some(turn) = picture.turn {
                     self.dev.vkd.queue_lock.begin_present_turn(turn);
@@ -676,8 +678,8 @@ impl Display for Presenter {
             tracing::info!("{line}");
         }
         if report.new_picture {
-            if let Some(p) = &self.current {
-                note_displayed(p);
+            if let (Some(p), Some(latch)) = (&self.current, latches) {
+                note_displayed(p, latch);
             }
         }
         self.frame = (f + 1) % FRAMES;
@@ -767,15 +769,18 @@ impl Display for Presenter {
     }
 }
 
-/// The overlay's display stage: decoded → handed to scan-out, on the session's HUD, and the
-/// capture-to-glass time the audio's A/V sync compares against.
-fn note_displayed(picture: &Picture) {
+/// The overlay's display stage on the session's HUD, and the capture-to-glass time the audio's
+/// A/V sync compares against. The picture reaches the glass at `latch`, the vblank its frame
+/// latches at: a present early in the refresh waits the longer for the same vblank.
+fn note_displayed(picture: &Picture, latch: Instant) {
     let now = u64::try_from(punktfunk_core::client::now_realtime_ns()).unwrap_or(0);
+    let wait = latch.saturating_duration_since(Instant::now());
+    let glass = now.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(0));
     if let Some(hud) = &picture.hud {
-        hud.note_displayed(picture.pts_ns, picture.decoded_ns, now, now);
+        hud.note_displayed(picture.pts_ns, picture.decoded_ns, now, glass);
     }
     if let Some(e2e) = &picture.e2e {
-        e2e.note(picture.pts_ns, now);
+        e2e.note(picture.pts_ns, glass);
     }
 }
 
