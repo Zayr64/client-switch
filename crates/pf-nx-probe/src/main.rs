@@ -57,6 +57,7 @@ fn main() {
 
     out.check(1, "std", std_steps(&dir));
     out.check(2, "sockets", socket_steps());
+    out.check(7, "socket-cost", socket_cost_steps());
     #[cfg(feature = "quic")]
     {
         let steps = quic_steps(&dir, &mut out);
@@ -345,6 +346,190 @@ fn set_rcvbuf(fd: libc::c_int, size: libc::c_int) -> Result<libc::c_int, std::io
         return Err(std::io::Error::last_os_error());
     }
     Ok(got)
+}
+
+/// What a socket call costs with no network under it: every step runs over loopback and
+/// reports means in microseconds. `empty` is a read with nothing queued, the bare call. The
+/// three datagram sizes tell a cost for each datagram from a cost for each byte, the batch tells
+/// what one call for 32 saves, and the stream shows the same megabyte read without datagrams.
+fn socket_cost_steps() -> Steps {
+    vec![
+        ("empty", empty_cost()),
+        ("udp-64", udp_cost(64)),
+        ("udp-1454", udp_cost(1454)),
+        ("udp-8000", udp_cost(8000)),
+        ("udp-batch", udp_batch_cost()),
+        ("tcp-64k", tcp_cost(64 << 10)),
+        ("tcp-1454", tcp_cost(1454)),
+    ]
+}
+
+/// Rounds each cost is a mean over.
+const COST_ROUNDS: u32 = 20;
+
+fn micros_each(total: Duration, n: u32) -> f64 {
+    total.as_secs_f64() * 1e6 / f64::from(n.max(1))
+}
+
+/// A read and a poll of a socket with nothing queued.
+fn empty_cost() -> Result<String, String> {
+    const CALLS: u32 = 200;
+    let socket = UdpSocket::bind("127.0.0.1:0").map_err(err)?;
+    socket.set_nonblocking(true).map_err(err)?;
+    let mut buf = [0u8; 64];
+    let start = Instant::now();
+    for _ in 0..CALLS {
+        if socket.recv_from(&mut buf).is_ok() {
+            return Err("a datagram on an unused socket".into());
+        }
+    }
+    let read = start.elapsed();
+    let mut fds = [libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    let start = Instant::now();
+    for _ in 0..CALLS {
+        // SAFETY: one live pollfd; a zero timeout returns at once.
+        unsafe { libc::poll(fds.as_mut_ptr(), 1, 0) };
+    }
+    Ok(format!(
+        "recv {:.0} us, poll {:.0} us a call",
+        micros_each(read, CALLS),
+        micros_each(start.elapsed(), CALLS)
+    ))
+}
+
+/// Datagrams of `size` bytes, sent and then read one a call, a few at a time so they fit the
+/// receive buffer the stack starts with.
+fn udp_cost(size: usize) -> Result<String, String> {
+    let (tx, rx) = (loopback()?, loopback()?);
+    let to = rx.local_addr().map_err(err)?;
+    let round = (24_000 / size).clamp(2, 16) as u32;
+    let payload = vec![0x5a_u8; size];
+    let mut buf = vec![0u8; size + 64];
+    let (mut sent, mut read) = (Duration::ZERO, Duration::ZERO);
+    for _ in 0..COST_ROUNDS {
+        let start = Instant::now();
+        for _ in 0..round {
+            tx.send_to(&payload, to).map_err(err)?;
+        }
+        sent += start.elapsed();
+        let start = Instant::now();
+        for _ in 0..round {
+            let (n, _) = rx.recv_from(&mut buf).map_err(err)?;
+            if n != size {
+                return Err(format!("read {n} of {size} bytes"));
+            }
+        }
+        read += start.elapsed();
+    }
+    let n = round * COST_ROUNDS;
+    Ok(format!(
+        "send {:.0} us, recv {:.0} us a datagram",
+        micros_each(sent, n),
+        micros_each(read, n)
+    ))
+}
+
+/// The stream client's read: up to 32 datagrams of 1454 bytes in one `recvmmsg`.
+#[cfg(any(target_os = "horizon", target_os = "linux"))]
+fn udp_batch_cost() -> Result<String, String> {
+    const BATCH: usize = 32;
+    const SIZE: usize = 1454;
+    const SLOT: usize = 2048;
+    let (tx, rx) = (loopback()?, loopback()?);
+    let to = rx.local_addr().map_err(err)?;
+    let granted = set_rcvbuf(rx.as_raw_fd(), 1 << 20).map_err(err)?;
+    let payload = [0x5a_u8; SIZE];
+    let mut slots = vec![0u8; BATCH * SLOT];
+    let (mut read, mut got_all) = (Duration::ZERO, 0u32);
+    for _ in 0..COST_ROUNDS {
+        for _ in 0..BATCH {
+            tx.send_to(&payload, to).map_err(err)?;
+        }
+        // SAFETY: all-zero is a valid value of these plain C structs.
+        let mut iovs: [libc::iovec; BATCH] = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let mut hdrs: [libc::mmsghdr; BATCH] = unsafe { std::mem::zeroed() };
+        for (i, slot) in slots.chunks_exact_mut(SLOT).enumerate() {
+            iovs[i] = libc::iovec {
+                iov_base: slot.as_mut_ptr().cast(),
+                iov_len: SLOT,
+            };
+            hdrs[i].msg_hdr.msg_iov = &mut iovs[i];
+            hdrs[i].msg_hdr.msg_iovlen = 1;
+        }
+        let start = Instant::now();
+        // SAFETY: `BATCH` headers, each over one live slot of `SLOT` bytes, outlive the call.
+        let got = unsafe {
+            libc::recvmmsg(
+                rx.as_raw_fd(),
+                hdrs.as_mut_ptr(),
+                BATCH as libc::c_uint,
+                libc::MSG_DONTWAIT,
+                std::ptr::null_mut(),
+            )
+        };
+        read += start.elapsed();
+        if got <= 0 {
+            return Err(format!("recvmmsg {got}: {}", std::io::Error::last_os_error()));
+        }
+        got_all += got as u32;
+    }
+    Ok(format!(
+        "{:.0} us a call, {:.0} us a datagram, {:.1} of {BATCH} a call, rcvbuf {granted}",
+        micros_each(read, COST_ROUNDS),
+        micros_each(read, got_all),
+        f64::from(got_all) / f64::from(COST_ROUNDS)
+    ))
+}
+
+#[cfg(not(any(target_os = "horizon", target_os = "linux")))]
+fn udp_batch_cost() -> Result<String, String> {
+    Ok("no recvmmsg here".into())
+}
+
+/// A megabyte through a loopback TCP stream, read `read_size` bytes a call.
+fn tcp_cost(read_size: usize) -> Result<String, String> {
+    use std::io::Read;
+    const TOTAL: usize = 1 << 20;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(err)?;
+    let addr = listener.local_addr().map_err(err)?;
+    let writer = std::thread::spawn(move || -> std::io::Result<()> {
+        let mut stream = std::net::TcpStream::connect(addr)?;
+        let chunk = vec![0x5a_u8; 64 << 10];
+        for _ in 0..TOTAL / chunk.len() {
+            stream.write_all(&chunk)?;
+        }
+        Ok(())
+    });
+    let (mut stream, _) = listener.accept().map_err(err)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(err)?;
+    let mut buf = vec![0u8; read_size];
+    let (mut read, mut calls) = (0usize, 0u32);
+    let start = Instant::now();
+    while read < TOTAL {
+        match stream.read(&mut buf).map_err(err)? {
+            0 => break,
+            n => read += n,
+        }
+        calls += 1;
+    }
+    let took = start.elapsed();
+    writer
+        .join()
+        .map_err(|_| "the writer panicked".to_string())?
+        .map_err(err)?;
+    if read != TOTAL {
+        return Err(format!("read {read} of {TOTAL} bytes"));
+    }
+    Ok(format!(
+        "{:.1} ms a MiB in {calls} reads, {:.0} us a read",
+        took.as_secs_f64() * 1e3,
+        micros_each(took, calls)
+    ))
 }
 
 /// mDNS discovery joins 224.0.0.251.
