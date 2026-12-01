@@ -119,9 +119,10 @@ enum StreamOutcome {
 const ABR_PROBE_KBPS: u32 = 320_000;
 
 /// A file of this name in the data directory holds megabits a second: automatic bitrate's
-/// ceiling for this run, for the handheld A/B. Outside [`CEILING_MBPS`] it is ignored.
+/// ceiling for this run, for the A/B. Outside [`CEILING_MBPS`] it is ignored. Past 20 is for a
+/// console whose CPU runs above stock, where a datagram costs the system less.
 const CEILING_MARKER: &str = "teto-mbps";
-const CEILING_MBPS: std::ops::RangeInclusive<u32> = 5..=20;
+const CEILING_MBPS: std::ops::RangeInclusive<u32> = 5..=40;
 
 /// The ceiling marker's megabits a second, when its content is a whole number in range.
 fn marker_mbps(content: &str) -> Option<u32> {
@@ -279,11 +280,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_ceiling_marker_takes_whole_megabits_from_5_to_20() {
+    fn the_ceiling_marker_takes_whole_megabits_from_5_to_40() {
         assert_eq!(marker_mbps("12\n"), Some(12));
         assert_eq!(marker_mbps(" 5 "), Some(5));
-        assert_eq!(marker_mbps("20"), Some(20));
-        for ignored in ["4", "21", "", "12.5", "12 Mb/s", "-12"] {
+        assert_eq!(marker_mbps("40"), Some(40));
+        for ignored in ["4", "41", "", "12.5", "12 Mb/s", "-12"] {
             assert_eq!(marker_mbps(ignored), None, "{ignored:?}");
         }
     }

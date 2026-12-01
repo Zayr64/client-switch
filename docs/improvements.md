@@ -294,7 +294,10 @@ microseconds a datagram, so what counts is how many datagrams cross it.
   other tick, so this saves datagrams only if the sensor runs between 125 and 250 Hz. `M new
   samples` shows its rate.
 - **A ceiling for the bitrate A/B.** A file `teto-mbps` in `/switch/punktfunk/` holding a whole
-  number from 5 to 20 sets Automatic's ceiling for that run. Without it the ceiling stays 20.
+  number from 5 to 40 sets Automatic's ceiling for that run. Without it the ceiling stays 20.
+  Past 20 is for a CPU above stock: at 16 Mb/s the receive call was busy 73% of the time at
+  1020 MHz, 380 microseconds a datagram, and 45% at 1785 MHz, 235 microseconds (NOTES,
+  2026-11-29), which puts the same load near 32 Mb/s.
 - **A GPU level for the A/B.** A file `nivel-gpu` holding `384` or `460` asks the system for
   that handheld configuration, with the CPU and the memory where the default has them (1020 and
   1331 MHz). Unasked, a title runs the GPU at 307 MHz. This is the request a retail game makes
@@ -314,6 +317,7 @@ microseconds a datagram, so what counts is how many datagrams cross it.
 | The same with `espera-fixa` | the same lines, `margin fixed at 3.00 ms, take at most 10.00 ms` | the baseline |
 | Smoothness, Automatic | `video presentation priority=Smooth { buffer: 1 }`; `decode to present` per window | 59 or 60 presented; decode to present 14 to 22 ms by the clocks |
 | `teto-mbps` at 20, 15, 12, 10 | `automatic bitrate ceiling max_mbps=… from_marker=true`; round trip, end to end, skipped pictures, core 3 in Status Monitor, and the eye | the lowest rate whose picture is still good |
+| `teto-mbps` at 25, 30, 35 with the CPU at 1785 MHz, set before the launch | the same lines, and `socket calls`: `… us a datagram, N% of the window in recvmmsg` | the highest rate whose round trip stays where it is at 20 |
 | `nivel-gpu` at 384, then 460, no overclock tool | `handheld gpu level set gpu_mhz=… configuration=… before=…` or `… refused`; the GPU in `lifecycle:` and `stats:`; `compose on the gpu`, `GPU room`, `picture taken`, end to end; the battery's drain if at hand | the GPU reads the level asked; composition shorter and the take later than without the file |
 | Any stream, the pad moving | `uplink a second: …` beside `socket calls` | M is the sensor's rate; N at or below M |
 | Any stream on Wi-Fi | `audio[10s]`: underruns, `concealed`, target, depth, a/v | far fewer underruns than 38 to 47 a session; the target near 10 ms; a/v back to its value after a stall |
