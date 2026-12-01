@@ -235,7 +235,7 @@ the vblank; quick acquires after a stall 0:… 4+:…`.
 
 **Markers** in `/switch/punktfunk/`: `fila-antiga` paces by the acquire, as v1.0.0 did;
 `sem-espera` paces on the vblank without the late sleep; `espera-fixa` keeps the late take's
-limit at 10 ms and never steers it. The first `presenter: paced …` line
+limit at 10 ms. The first `presenter: paced …` line
 in the log names the mode, and when vi gave no vsync event says so with vi's result.
 
 **The test.** Handheld at stock clocks, the same game, Smooth 1: one round each with
@@ -254,10 +254,10 @@ marker there.
 
 ### Latency and load round: what changed and how to test
 
-None of this has run on the console yet. Two facts shape it. A picture that lands after the take
-waits a whole refresh, so the take should sit as late as the console allows and never among the
-arrivals. And the load is the system's socket service on core 3, at about 330 microseconds a
-datagram, so what counts is how many datagrams cross it.
+It ran on the console on 2026-11-29 (PR 38; NOTES has what the round showed). Two facts shape
+it. A picture that lands after the take waits a whole refresh, so the take should sit as late as
+the console allows. And the load is the system's socket service on core 3, at about 330
+microseconds a datagram, so what counts is how many datagrams cross it.
 
 - **The late take finds its limit.** The 10 ms cap was a guess at the compositor's deadline. The
   limit starts there and moves 0.25 ms later after 600 presents in a row taken at it with no
@@ -268,12 +268,19 @@ datagram, so what counts is how many datagrams cross it.
   **Where it helps:** only where the GPU's room is past 10 ms. With the GPU at 384 MHz
   composition took 4.15 ms (issue 30), which puts the room near 9.5 ms: the take already sits
   at the room and the limit never moves. At 768 MHz and up the room is about 11.5 to 12.3 ms.
-- **The take keeps clear of the arrivals,** under Lowest latency. The host's frame clock and the
-  panel's drift apart, so the arrivals walk through the refresh. While their band sits on the
-  take, some pictures show a refresh late and others never. When the band comes within 1 ms of
-  the limit, the take moves 2 ms before the band, so every picture goes to the next refresh,
-  and returns once the band is 2 ms clear. A band too wide to clear leaves the take at the
-  limit. The band estimate is PR 15's (`pf-nx-vk/src/steer.rs`). Smoothness is not steered.
+- **The take does not move for the arrivals.** The host's frame clock and the panel's drift
+  apart, so the arrivals walk through the refresh. While their band sits on the take, some
+  pictures show a refresh late and others never. The round's build moved the take before the
+  band then. Every frame latches at the vblank after its take, so the move showed no picture
+  sooner and sent each one the take would have caught a refresh later: at 1785 MHz, 16.7 ms
+  more to the glass for 4 pictures in 600 no longer replaced (NOTES, 2026-11-29). The take
+  stays at the limit. `present[10s]` still reports the band, by PR 15's estimate
+  (`pf-nx-vk/src/arrivals.rs`).
+- **End to end runs to the vblank.** The figure and the display stage ended at the present
+  call, so a take early in the refresh read as less delay than the glass showed. Both now end
+  at the vblank the frame latches at, and `display` splits into `pace`, decoded to present, and
+  `latch`, present to vblank. A figure from before the change is short by the refresh less the
+  take: 6.7 ms at a 10 ms take, 16 ms at 0.7 ms.
 - **Automatic smoothness is one frame.**
 - **The uplink is counted.** `stats:` adds `uplink a second: pad N, motion N of M new samples,
   touch N, other N`: what the input thread hands core. Core's own sends are not in it; the
@@ -298,9 +305,9 @@ datagram, so what counts is how many datagrams cross it.
 
 | Run | Read | Pass |
 | --- | --- | --- |
-| Lowest latency, no marker | `present[10s]`: `limit … ms, N later, N missed, N queued after a stall, GPU room …`, then `arrivals at … ms in a … ms band, take …, N moves`; `unseen (replaced)` in `stats:` | no run of misses; unseen near zero while the band crosses the take |
+| Lowest latency, no marker | `present[10s]`: `limit … ms, N later, N missed, N queued after a stall, GPU room …`, then `arrivals at … ms in a … ms band`; `unseen (replaced)` and end to end in `stats:` | no run of misses; end to end no higher than with `espera-fixa` |
 | The same with `espera-fixa` | the same lines, `limit fixed at 10.00 ms` | the baseline |
-| Smoothness, Automatic | `video presentation priority=Smooth { buffer: 1 }`; end to end per window | steady at 21 to 25 ms, 59 or 60 presented |
+| Smoothness, Automatic | `video presentation priority=Smooth { buffer: 1 }`; `decode to present` per window | 59 or 60 presented; decode to present 14 to 22 ms by the clocks |
 | `teto-mbps` at 20, 15, 12, 10 | `automatic bitrate ceiling max_mbps=… from_marker=true`; round trip, end to end, skipped pictures, core 3 in Status Monitor, and the eye | the lowest rate whose picture is still good |
 | `nivel-gpu` at 384, then 460, no overclock tool | `handheld gpu level set gpu_mhz=… configuration=… before=…` or `… refused`; the GPU in `lifecycle:` and `stats:`; `compose on the gpu`, `GPU room`, `picture taken`, end to end; the battery's drain if at hand | the GPU reads the level asked; composition shorter and the take later than without the file |
 | Any stream, the pad moving | `uplink a second: …` beside `socket calls` | M is the sensor's rate; N at or below M |

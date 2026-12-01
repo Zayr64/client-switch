@@ -208,3 +208,33 @@ record their clocks; the numbers below are under that profile unless an item say
   (title at `be98e16`, 2026-10-31).
 - With the accelerometer's sign flipped, a pad lying still reads [0, 1, 0] g on the wire, as
   SDL's frame has it (title at `8a18316`, 2026-10-31).
+- The latency round, handheld on Wi-Fi, six sessions of six minutes with the clocks set
+  through sys-clk (title at `95a8cd3`, 2026-11-29; the logs are on PR 38). End to end below
+  ends at the present call, as that build measured it.
+  - The GPU's room for the late take was 8.45 ms at 307 MHz (composition 5.2 ms), 10.1 ms at
+    460.8 MHz (3.54 ms) and 11.4 ms at 768 MHz (2.21 ms). At 768 MHz the limit walked from 10
+    to 11.25 ms; at the lower two the room holds the take under the limit. No take missed its
+    vblank in any session.
+  - `nivel-gpu` 460 was granted: configuration `0x92220008` from `0x00020003`, and the GPU read
+    460.8 MHz.
+  - Moving the take before the arrivals cost a refresh. At CPU 1785 MHz the band was 5 ms wide
+    and wholly before a 10 ms take when the take moved to 0.7 ms: the loop's wait for the next
+    vblank went from 5.5 to 14.8 ms, end to end rose 7.7 ms to the present and a whole refresh
+    to the vblank, and unseen pictures fell from about 5 to 1 in 600. At CPU 1020 and GPU 768 MHz the
+    steered session against `espera-fixa`: 23 against 54 unseen in 600, 56 against 54
+    presented a second, end to end 28.1 against 26.0 ms p50 to the present, about 39 against
+    33 ms to the vblank.
+  - At CPU 1020 MHz the arrivals' band was 6 to 7 ms wide and the round trip 7 to 8 ms below
+    12 Mb/s delivered, and 11 to 12 ms wide with a round trip of 15 to 17 ms from 12 Mb/s up.
+    At 1785 MHz both stayed near 5 to 6 ms at every rate. Unsteered, the band walked through
+    the refresh at about 2 ms a minute. Automatic delivered 17.0 Mb/s at most under its 20
+    Mb/s ceiling.
+  - Smoothness at one frame presented 59 to 60 a second. Decode to present ran 21.6 ms p50 at
+    stock clocks, 13.7 ms at CPU 1785 MHz and 15.9 ms at GPU 460.8 MHz.
+  - Audio: no silent underrun, and 0 to 16 audible ones a session against 38 to 47 before,
+    with 3,000 to 6,800 frames concealed. After one CPU clock change a/v sat at +56 to +78 ms
+    for 90 seconds and came back at about 0.4 ms a second.
+  - The uplink: the sensor ran at 200 Hz and motion left at 88 datagrams a second in the
+    median, 113 at most; the pad at 46, 100 at most.
+  - Opening the sys-clk overlay mid-stream stalled the stream for 2 to 6 s each time (round
+    trip up to 760 ms), and Automatic restarted at 5 to 10 Mb/s.
