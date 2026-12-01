@@ -29,7 +29,7 @@ use super::touch::{Screen, TouchRouter};
 use super::{App, StreamOutcome};
 use crate::core::model::GamepadType;
 use crate::core::settings::{NxSettings, GYRO_CONTROLLER_KEY};
-use crate::platform::{Fit, PadFeedback, PadSample, Pads, SystemEvent, TouchPoint};
+use crate::platform::{Fit, PadFeedback, PadKind, PadSample, Pads, SystemEvent, TouchPoint};
 use crate::services::paths;
 use crate::session::{Connected, InputSender};
 
@@ -51,6 +51,8 @@ enum ToInput {
     Output((u32, u32)),
     /// The dial's Controller type: every pad plugs in again as this kind.
     PadType(GamepadType),
+    /// The dial's Guide or Quick Access: a tap of this wire bit on the host's pad.
+    Tap(u32),
 }
 
 /// The input thread and its channels. Dropping it without [`Self::stop`] leaks the pads.
@@ -136,6 +138,18 @@ fn input_loop(
                     router.replug_all(kind, &mut wire);
                     motion.still_all(&mut rich);
                 }
+                ToInput::Tap(bit) => {
+                    let client = input.client();
+                    let quick_access = |pad| {
+                        let declared = declared_pad(kind, pad, client);
+                        let (asked, resolved) = (client.requested_gamepad, client.resolved_gamepad);
+                        punktfunk_core::config::pad_has_quick_access(declared, asked, resolved)
+                    };
+                    match router.tap(bit, Instant::now(), quick_access) {
+                        Some(pad) => tracing::info!("dial: tap {bit:#x} on pad {pad}"),
+                        None => tracing::info!("dial: tap {bit:#x} with no pad plugged in, nothing sent"),
+                    }
+                }
             }
         }
         batch.clear();
@@ -199,13 +213,17 @@ fn input_loop(
 
 /// Whether the host's pad for `sample` takes motion. A pad that declared no kind of its own
 /// (`Auto`) is the session's pad.
-fn motion_reaches(kind: GamepadType, sample: &PadSample, client: &punktfunk_core::client::NativeClient) -> bool {
-    use punktfunk_core::config::{pad_motion_reaches, GamepadPref};
-    let declared = match resolve_kind(kind, sample.kind).to_core() {
-        GamepadPref::Auto => client.requested_gamepad,
+fn motion_reaches(kind: GamepadType, sample: &PadSample, client: &NativeClient) -> bool {
+    let declared = declared_pad(kind, sample.kind, client);
+    punktfunk_core::config::pad_motion_reaches(declared, client.requested_gamepad, client.resolved_gamepad)
+}
+
+/// The kind a pad declared to the host: the session's pad when it declared none (`Auto`).
+fn declared_pad(kind: GamepadType, pad: PadKind, client: &NativeClient) -> punktfunk_core::config::GamepadPref {
+    match resolve_kind(kind, pad).to_core() {
+        punktfunk_core::config::GamepadPref::Auto => client.requested_gamepad,
         pref => pref,
-    };
-    pad_motion_reaches(declared, client.requested_gamepad, client.resolved_gamepad)
+    }
 }
 
 /// The host's rumble, onto the pads. The plane drains every tick: a bounded plane left unread
@@ -440,6 +458,7 @@ fn stream(
             connected.client(),
             &mut pad_type,
             &mut keyboard,
+            &input.to,
         ) {
             break n;
         }
@@ -598,6 +617,7 @@ fn take_ring_commands(
     client: &NativeClient,
     pad_type: &mut GamepadType,
     keyboard: &mut bool,
+    to_input: &Sender<ToInput>,
 ) -> Option<Next> {
     for cmd in fired.into_iter().chain(std::iter::from_fn(|| ring.take_command())) {
         match cmd {
@@ -613,6 +633,10 @@ fn take_ring_commands(
             // Shown once the dial's close has gone out to the input thread.
             RingCommand::Keyboard => *keyboard = true,
             RingCommand::Shortcut(keys) => send_chord(client, &keys),
+            // Guide and Quick Access: the input thread taps them on the pad the host has.
+            RingCommand::TapButton(bit) => {
+                let _ = to_input.send(ToInput::Tap(bit));
+            }
             other => tracing::info!("dial: {other:?} does nothing on this console"),
         }
     }
