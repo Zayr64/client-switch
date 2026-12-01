@@ -8,7 +8,7 @@ use std::cell::OnceCell;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use pf_nx_app::platform::{Clocks, Lifecycle, SocketCalls, SystemEvent};
+use pf_nx_app::platform::{Clocks, Lifecycle, SocketCalls, SystemCalls, SystemEvent};
 use pf_nx_sys::applet::{self, FocusState, HookEvent};
 use pf_nx_sys::{apm, clk, mem, pl, rt, set, socket, swkbd};
 
@@ -134,6 +134,21 @@ impl Lifecycle for NxLifecycle {
             gpu_hz: c.gpu_hz,
             emc_hz: c.emc_hz,
         })
+    }
+
+    fn system_calls(&self) -> Option<SystemCalls> {
+        let c = rt::system_calls();
+        Some(SystemCalls {
+            calls: c.calls,
+            ns: c.ns,
+            nv: c.nv,
+            poll_ns: c.poll_ns,
+            send_to_ns: c.send_to_ns,
+        })
+    }
+
+    fn thread_cpu(&self) -> Vec<(String, u64)> {
+        pf_nx_sys::thread::cpu_times()
     }
 
     fn socket_calls(&self) -> Option<SocketCalls> {

@@ -74,6 +74,38 @@ impl App {
         *last = Some((now, at));
         window
     }
+
+    /// The service requests and the threads' CPU time since the last call, a line each; the
+    /// first call only starts the count.
+    fn load_window(&self, last: &mut Option<Load>) -> Vec<String> {
+        let (Some(calls), Some(sockets)) = (self.lifecycle.system_calls(), self.lifecycle.socket_calls()) else {
+            return Vec::new();
+        };
+        let now = Load {
+            calls,
+            sockets,
+            threads: self.lifecycle.thread_cpu(),
+            at: Instant::now(),
+        };
+        let lines = last.as_ref().map_or_else(Vec::new, |then| {
+            let secs = now.at.duration_since(then.at).as_secs_f64();
+            let mut lines = vec![now.calls.window(&then.calls, &now.sockets, &then.sockets, secs)];
+            if !now.threads.is_empty() {
+                lines.push(crate::platform::thread_window(&now.threads, &then.threads, secs));
+            }
+            lines
+        });
+        *last = Some(now);
+        lines
+    }
+}
+
+/// What the title had asked of the system and used of its cores at one instant.
+pub(crate) struct Load {
+    calls: crate::platform::SystemCalls,
+    sockets: SocketCalls,
+    threads: Vec<(String, u64)>,
+    at: Instant,
 }
 
 /// The CPU clock of every performance configuration a retail console runs a game at.

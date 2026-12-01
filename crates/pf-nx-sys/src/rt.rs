@@ -6,7 +6,7 @@
 
 use core::arch::asm;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -43,6 +43,11 @@ extern "C" {
         addr: *const c_void,
         addr_len: u32,
     ) -> isize;
+    fn __real_svcSendSyncRequest(session: u32) -> u32;
+    fn __real_nvOpen(fd: *mut u32, path: *const c_char) -> u32;
+    fn __real_nvIoctl(fd: u32, request: u32, argp: *mut c_void) -> u32;
+    fn __real_nvIoctl2(fd: u32, request: u32, argp: *mut c_void, inbuf: *const c_void, inbuf_size: usize) -> u32;
+    fn __real_nvIoctl3(fd: u32, request: u32, argp: *mut c_void, outbuf: *mut c_void, outbuf_size: usize) -> u32;
     fn __errno() -> *mut c_int;
     fn threadClose(t: *mut c_void) -> u32;
     fn __libnx_free(p: *mut c_void);
@@ -462,8 +467,11 @@ pub fn socket_calls() -> SocketCalls {
 #[no_mangle]
 pub unsafe extern "C" fn __wrap_poll(fds: *mut c_void, nfds: u32, timeout: c_int) -> c_int {
     POLLS.fetch_add(1, Ordering::Relaxed);
+    let start = tick();
     // SAFETY: the caller's arguments.
-    unsafe { __real_poll(fds, nfds, timeout) }
+    let rc = unsafe { __real_poll(fds, nfds, timeout) };
+    POLL_TICKS.fetch_add(tick().wrapping_sub(start), Ordering::Relaxed);
+    rc
 }
 
 /// # Safety
@@ -531,8 +539,175 @@ pub unsafe extern "C" fn __wrap_sendto(
     addr_len: u32,
 ) -> isize {
     SEND_TOS.fetch_add(1, Ordering::Relaxed);
+    let start = tick();
     // SAFETY: the caller's arguments.
-    unsafe { __real_sendto(fd, buf, len, flags, addr, addr_len) }
+    let rc = unsafe { __real_sendto(fd, buf, len, flags, addr, addr_len) };
+    SEND_TO_TICKS.fetch_add(tick().wrapping_sub(start), Ordering::Relaxed);
+    rc
+}
+
+/// The system tick: the counter libnx's `armGetSystemTick` reads, which a title may read with
+/// no call. It needs no thread state, so a wrapper may use it before the runtime is up.
+#[inline(always)]
+fn tick() -> u64 {
+    let t: u64;
+    // SAFETY: reads a counter register; nothing is written and no memory is touched.
+    unsafe { asm!("mrs {t}, cntpct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+    t
+}
+
+/// The system tick's rate in Hz, 19.2 MHz on this console.
+fn tick_hz() -> u64 {
+    let hz: u64;
+    // SAFETY: as `tick`.
+    unsafe { asm!("mrs {hz}, cntfrq_el0", hz = out(reg) hz, options(nomem, nostack, preserves_flags)) };
+    hz.max(1)
+}
+
+pub(crate) fn ticks_to_ns(ticks: u64) -> u64 {
+    (u128::from(ticks) * 1_000_000_000 / u128::from(tick_hz())) as u64
+}
+
+/// The devices of the graphics driver service a call goes to, as [`SystemCalls::nv`] orders
+/// them: the GPU, NVDEC, the VIC, the events both wait on, memory maps, anything else.
+pub const NV_DEVICES: usize = 6;
+const NV_GPU: usize = 0;
+const NV_NVDEC: usize = 1;
+const NV_VIC: usize = 2;
+const NV_EVENTS: usize = 3;
+const NV_MAP: usize = 4;
+const NV_OTHER: usize = 5;
+
+static IPC_CALLS: AtomicU64 = AtomicU64::new(0);
+static IPC_TICKS: AtomicU64 = AtomicU64::new(0);
+static POLL_TICKS: AtomicU64 = AtomicU64::new(0);
+static SEND_TO_TICKS: AtomicU64 = AtomicU64::new(0);
+static NV_CALLS: [AtomicU64; NV_DEVICES] = [const { AtomicU64::new(0) }; NV_DEVICES];
+static NV_TICKS: [AtomicU64; NV_DEVICES] = [const { AtomicU64::new(0) }; NV_DEVICES];
+/// The device behind each of the service's descriptors, which it hands out from zero.
+static NV_FD_DEVICE: [AtomicU8; 64] = [const { AtomicU8::new(NV_OTHER as u8) }; 64];
+
+/// Every request the title's threads sent a system service since it started, and the time
+/// they spent in them. The system serves all of it on core 3, beside the network and the
+/// drivers, so time in a request is that core's work or a wait for it. `nv` is the graphics
+/// driver service's share by device, calls then nanoseconds; the socket calls are in
+/// [`SocketCalls`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemCalls {
+    pub calls: u64,
+    pub ns: u64,
+    pub nv: [(u64, u64); NV_DEVICES],
+    pub poll_ns: u64,
+    pub send_to_ns: u64,
+}
+
+pub fn system_calls() -> SystemCalls {
+    let read = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let mut nv = [(0, 0); NV_DEVICES];
+    for (i, slot) in nv.iter_mut().enumerate() {
+        *slot = (read(&NV_CALLS[i]), ticks_to_ns(read(&NV_TICKS[i])));
+    }
+    SystemCalls {
+        calls: read(&IPC_CALLS),
+        ns: ticks_to_ns(read(&IPC_TICKS)),
+        nv,
+        poll_ns: ticks_to_ns(read(&POLL_TICKS)),
+        send_to_ns: ticks_to_ns(read(&SEND_TO_TICKS)),
+    }
+}
+
+/// Every service request of every thread passes here, from before `main`: it reads the tick
+/// and adds to two counters, and touches nothing a thread must set up first.
+///
+/// # Safety
+/// As `svcSendSyncRequest`.
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_svcSendSyncRequest(session: u32) -> u32 {
+    let start = tick();
+    // SAFETY: the caller's argument; the request sits in the thread's own message buffer.
+    let rc = unsafe { __real_svcSendSyncRequest(session) };
+    IPC_TICKS.fetch_add(tick().wrapping_sub(start), Ordering::Relaxed);
+    IPC_CALLS.fetch_add(1, Ordering::Relaxed);
+    rc
+}
+
+/// Notes which device a descriptor of the graphics driver service opens.
+///
+/// # Safety
+/// As `nvOpen`.
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_nvOpen(fd: *mut u32, path: *const c_char) -> u32 {
+    // SAFETY: the caller's arguments.
+    let rc = unsafe { __real_nvOpen(fd, path) };
+    if rc == 0 && !fd.is_null() && !path.is_null() {
+        // SAFETY: a successful open wrote `fd`, and `path` is the caller's C string.
+        let (fd, path) = unsafe { (*fd, core::ffi::CStr::from_ptr(path)) };
+        let device = match path.to_bytes() {
+            b"/dev/nvhost-gpu" | b"/dev/nvhost-as-gpu" | b"/dev/nvhost-ctrl-gpu" => NV_GPU,
+            b"/dev/nvhost-nvdec" => NV_NVDEC,
+            b"/dev/nvhost-vic" => NV_VIC,
+            b"/dev/nvhost-ctrl" => NV_EVENTS,
+            b"/dev/nvmap" => NV_MAP,
+            _ => NV_OTHER,
+        };
+        if let Some(slot) = NV_FD_DEVICE.get(fd as usize) {
+            slot.store(device as u8, Ordering::Relaxed);
+        }
+    }
+    rc
+}
+
+fn note_nv(fd: u32, start: u64) {
+    let device = NV_FD_DEVICE
+        .get(fd as usize)
+        .map_or(NV_OTHER, |d| usize::from(d.load(Ordering::Relaxed)));
+    NV_TICKS[device].fetch_add(tick().wrapping_sub(start), Ordering::Relaxed);
+    NV_CALLS[device].fetch_add(1, Ordering::Relaxed);
+}
+
+/// # Safety
+/// As `nvIoctl`.
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_nvIoctl(fd: u32, request: u32, argp: *mut c_void) -> u32 {
+    let start = tick();
+    // SAFETY: the caller's arguments.
+    let rc = unsafe { __real_nvIoctl(fd, request, argp) };
+    note_nv(fd, start);
+    rc
+}
+
+/// # Safety
+/// As `nvIoctl2`.
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_nvIoctl2(
+    fd: u32,
+    request: u32,
+    argp: *mut c_void,
+    inbuf: *const c_void,
+    inbuf_size: usize,
+) -> u32 {
+    let start = tick();
+    // SAFETY: the caller's arguments.
+    let rc = unsafe { __real_nvIoctl2(fd, request, argp, inbuf, inbuf_size) };
+    note_nv(fd, start);
+    rc
+}
+
+/// # Safety
+/// As `nvIoctl3`.
+#[no_mangle]
+pub unsafe extern "C" fn __wrap_nvIoctl3(
+    fd: u32,
+    request: u32,
+    argp: *mut c_void,
+    outbuf: *mut c_void,
+    outbuf_size: usize,
+) -> u32 {
+    let start = tick();
+    // SAFETY: the caller's arguments.
+    let rc = unsafe { __real_nvIoctl3(fd, request, argp, outbuf, outbuf_size) };
+    note_nv(fd, start);
+    rc
 }
 
 /// libnx's crt0 runs `.init_array` through these; rust-lld links no crti/crtn to define them.

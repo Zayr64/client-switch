@@ -21,12 +21,15 @@ pub const AUDIO: i32 = 0x2A;
 /// Thread names whose outcome is logged.
 static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Core calls this at the start of each hot thread; the first install wins.
+/// Notes the main thread for the CPU report and has core raise each hot thread at its start;
+/// the first install wins.
 pub fn install() {
+    thread::note_current("main");
     punktfunk_core::client::set_thread_boost(|| raise(HOT));
 }
 
-/// Raises the calling thread to `prio`, else to [`MAIN`]. A thread both refuse stays where it is.
+/// Raises the calling thread to `prio`, else to [`MAIN`], and notes it for the CPU report. A
+/// thread both refuse stays where it is.
 pub fn raise(prio: i32) {
     let (got, refused) = match thread::set_current_priority(prio) {
         Ok(()) => (Ok(prio), None),
@@ -36,6 +39,7 @@ pub fn raise(prio: i32) {
         ),
     };
     let name = std::thread::current().name().unwrap_or("unnamed").to_owned();
+    thread::note_current(&name);
     {
         let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.contains(&name) {

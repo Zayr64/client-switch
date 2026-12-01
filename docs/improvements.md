@@ -325,6 +325,45 @@ microseconds a datagram, so what counts is how many datagrams cross it.
 A round at stock clocks matters most: every number in issue 30 at 1785 MHz hides what fewer
 datagrams buy.
 
+### What a datagram costs: the instruments
+
+**Known** (NOTES, 2026-11-29). In a stream a datagram costs about 390 microseconds of the
+receive call at 1020 MHz and 235 at 1785 MHz, about 400,000 CPU cycles, at every rate and
+whatever the host's pacing. A desktop reads one in 3 microseconds. The call adds nothing of its
+own: its time is a straight line through zero in the datagrams it returns. The connect's speed
+test, before the stream, drains one in about 250 microseconds. The title asks for libnx's
+default sockets, and datagrams already fill the MTU.
+
+**Not known:** whether that time is the socket service's own work for a datagram, the network
+under it, or a wait for core 3, where the system serves every request: the sockets, the GPU
+driver, NVDEC, the audio device.
+
+**The instruments**, all log only:
+
+- **`probe 7 socket-cost`**, in the probe NRO, no stream and no network: over loopback, a read
+  and a poll of an empty socket, datagrams of 64, 1454 and 8000 bytes read one a call, 32 of
+  1454 in one `recvmmsg`, and a megabyte over TCP in 64 KiB and in 1454-byte reads.
+- **`system calls`**, every ten seconds in a stream: every request the title sent a system
+  service, as calls a second and the share of the window its threads spent in them, split
+  into the socket calls, the graphics driver service by device (GPU, NVDEC, VIC, the events
+  both wait on, memory maps) and the rest. The shares pass 100% when threads wait at once.
+- **`threads`**, beside it: the CPU time of the main thread and each hot thread, as shares of
+  a core.
+
+**How to read them.**
+
+| Reading | Means |
+| --- | --- |
+| A loopback datagram near 390 microseconds | the socket service itself; the network is not the cost |
+| The same at 64, 1454 and 8000 bytes | a cost for each datagram, not each byte: fewer, larger datagrams or a stream socket carry more |
+| Rising with the size | a cost for each byte, which only fewer bytes lower |
+| A loopback datagram far under 390 | the Wi-Fi path, or the wait for core 3; `system calls` says how much the GPU, NVDEC and the rest ask of that core |
+| `empty` near the datagram's cost | the request itself is dear, whatever it carries |
+| A thread near 100% in `threads` | the title's own code is a limit, apart from the system's |
+
+**The test.** The probe NRO once, from hbmenu, clocks at stock: `probe.log` in
+`/switch/punktfunk/`. Then any five-minute stream at stock clocks.
+
 **Still open: the slow way back after a hitch** (issue 30, item 4). Read from the code, not
 built. A standing `2+` in `slot[10s]` means pictures held for a due time not yet reached. The due
 times come from core's cadence loop, which after a jump in the host's stamps takes seconds to

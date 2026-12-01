@@ -414,6 +414,7 @@ fn stream(
     let mut last_elapsed = Duration::ZERO;
     let mut dial_was_open = false;
     let mut sockets = None;
+    let mut load = None;
     let mut last_frame = Instant::now();
     let mut shown_holding = false;
 
@@ -491,6 +492,9 @@ fn stream(
             tracing::info!("stats: {} | {core}{}", perf.take_window(), app.clocks_suffix());
             app.warn_slow_cpu(&mut slow_cpu);
             if let Some(line) = app.socket_window(&mut sockets) {
+                tracing::info!("{line}");
+            }
+            for line in app.load_window(&mut load) {
                 tracing::info!("{line}");
             }
         }

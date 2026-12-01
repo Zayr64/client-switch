@@ -231,7 +231,11 @@ record their clocks; the numbers below are under that profile unless an item say
     the refresh at about 2 ms a minute. Automatic delivered 17.0 Mb/s at most under its 20
     Mb/s ceiling. At about 16 Mb/s, some 1,930 datagrams a second, the receive call was busy
     73% of the time at 1020 MHz, 380 microseconds a datagram, and 45% at 1785 MHz, 235
-    microseconds.
+    microseconds. At 1020 MHz that cost held at every rate, 390 to 510 microseconds a
+    datagram from 300 to 2,000 datagrams a second, whatever the host's pacing, and a call's
+    time was a straight line through zero in the datagrams it returned (164 windows). Before
+    a stream, the connect's speed test drained 166 datagrams in 38 to 48 ms, 230 to 290
+    microseconds each.
   - Smoothness at one frame presented 59 to 60 a second. Decode to present ran 21.6 ms p50 at
     stock clocks, 13.7 ms at CPU 1785 MHz and 15.9 ms at GPU 460.8 MHz.
   - Audio: no silent underrun, and 0 to 16 audible ones a session against 38 to 47 before,

@@ -35,7 +35,12 @@
       "--wrap=recv",
       "--wrap=recvfrom",
       "--wrap=send",
-      "--wrap=sendto"
+      "--wrap=sendto",
+      "--wrap=svcSendSyncRequest",
+      "--wrap=nvOpen",
+      "--wrap=nvIoctl",
+      "--wrap=nvIoctl2",
+      "--wrap=nvIoctl3"
     ]
   },
   "relocation-model": "pic",
