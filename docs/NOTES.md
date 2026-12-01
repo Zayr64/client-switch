@@ -213,8 +213,9 @@ record their clocks; the numbers below are under that profile unless an item say
   ends at the present call, as that build measured it.
   - The GPU's room for the late take was 8.45 ms at 307 MHz (composition 5.2 ms), 10.1 ms at
     460.8 MHz (3.54 ms) and 11.4 ms at 768 MHz (2.21 ms). At 768 MHz the limit walked from 10
-    to 11.25 ms; at the lower two the room holds the take under the limit. No take missed its
-    vblank in any session.
+    to 11.25 ms; at the lower two the room holds the take under the limit. About 58,000 frames
+    had 3.0 to 3.3 ms left after the GPU's work, at 307 and 460.8 MHz, and no stream's frame
+    was found queued at the next present past the first seconds of a session.
   - `nivel-gpu` 460 was granted: configuration `0x92220008` from `0x00020003`, and the GPU read
     460.8 MHz.
   - Moving the take before the arrivals cost a refresh. At CPU 1785 MHz the band was 5 ms wide

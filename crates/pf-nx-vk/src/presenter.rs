@@ -38,6 +38,25 @@ struct FrameRes {
     in_use: Option<Arc<Picture>>,
 }
 
+/// What a stream's frame composes, as far as it sets the GPU's time for the frame: the picture's
+/// planes and size, and whether the UI layer is drawn over it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    planes: std::mem::Discriminant<Planes>,
+    size: (u32, u32),
+    ui: bool,
+}
+
+impl Shape {
+    fn of(picture: &Picture, ui: bool) -> Self {
+        Self {
+            planes: std::mem::discriminant(&picture.planes),
+            size: (picture.width, picture.height),
+            ui,
+        }
+    }
+}
+
 /// Read-back: an image the composition is drawn into again, and a buffer it is copied to.
 struct Readback {
     image: vk::Image,
@@ -67,6 +86,9 @@ pub struct Presenter {
     /// The slot's arrival times, drained at each take.
     arrivals: Vec<Instant>,
     current: Option<Arc<Picture>>,
+    /// What the last frame composed, and each command buffer slot's last frame.
+    shape: Option<Shape>,
+    shapes: [Option<Shape>; FRAMES],
     stream: Option<Fit>,
     last_present: Option<Instant>,
     readback: Option<Readback>,
@@ -186,6 +208,8 @@ impl Presenter {
             slot,
             arrivals: Vec::with_capacity(64),
             current: None,
+            shape: None,
+            shapes: [None; FRAMES],
             stream: None,
             last_present: None,
             readback: None,
@@ -553,7 +577,8 @@ impl Display for Presenter {
             .map_err(|e| anyhow!("wait_for_fences: {e}"))?;
         self.frames[f].in_use = None;
         let gpu_us = self.timer.as_ref().and_then(|t| t.read(&self.dev, f));
-        if let Some(us) = gpu_us {
+        // The late take budgets on frames that composed what the frames compose now.
+        if let Some(us) = gpu_us.filter(|_| self.shape.is_some() && self.shapes[f] == self.shape) {
             self.pace.note_gpu(us);
         }
         if self.stale {
@@ -608,6 +633,15 @@ impl Display for Presenter {
             report.overflow = drops.overflow;
         }
         self.frames[f].in_use = self.current.clone();
+        let shape = self
+            .stream
+            .and(self.current.as_deref())
+            .map(|p| Shape::of(p, self.ui_on));
+        if shape != self.shape {
+            self.shape = shape;
+            self.pace.reset_gpu();
+        }
+        self.shapes[f] = shape;
         let sets = self.frames[f].sets;
 
         // SAFETY: the command buffer is not in flight (fence waited) and its pool allows reset;

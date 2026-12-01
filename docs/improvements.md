@@ -209,11 +209,12 @@ None of this has run on the console yet.
   with one queued, a frame a tab change draws past the refresh repeated one. The dev box's offscreen target is
   unchanged.
 - **The late take.** While streaming, the presenter sleeps after the vblank until the GPU's
-  slowest of its last 32 frames plus 3 ms remain, at most a limit into the refresh, then takes
-  the picture. The limit is 10 ms, or what the stream finds: see [Latency and load
+  slowest of its last 32 frames plus a margin remain, then takes the picture. The margin is
+  3 ms, or what the stream finds: see [Latency and load
   round](#latency-and-load-round-what-changed-and-how-to-test). `latch` is the vblank after the one waited for, so `slot[10s]` counts the sleep
-  as time saved, not as lateness. No sleep until 32 GPU readings exist after a stream starts or
-  the swapchain changes.
+  as time saved, not as lateness. No sleep until 32 GPU readings exist after a stream starts,
+  the swapchain changes, or the frames compose something else: another kind or size of
+  picture, the UI layer on or off.
 - **Luma read once at one to one.** A picture the size of the output reads one luma texel a
   pixel in the tiled pass, five fetches instead of eight; chroma keeps its filter. Both paths
   work out the block-linear offset as a row part plus a column part, two of each per 2x2
@@ -235,7 +236,7 @@ the vblank; quick acquires after a stall 0:… 4+:…`.
 
 **Markers** in `/switch/punktfunk/`: `fila-antiga` paces by the acquire, as v1.0.0 did;
 `sem-espera` paces on the vblank without the late sleep; `espera-fixa` keeps the late take's
-limit at 10 ms. The first `presenter: paced …` line
+margin at 3 ms and the take at most 10 ms into the refresh. The first `presenter: paced …` line
 in the log names the mode, and when vi gave no vsync event says so with vi's result.
 
 **The test.** Handheld at stock clocks, the same game, Smooth 1: one round each with
@@ -259,22 +260,26 @@ it. A picture that lands after the take waits a whole refresh, so the take shoul
 the console allows. And the load is the system's socket service on core 3, at about 330
 microseconds a datagram, so what counts is how many datagrams cross it.
 
-- **The late take finds its limit.** The 10 ms cap was a guess at the compositor's deadline. The
-  limit starts there and moves 0.25 ms later after 600 presents in a row taken at it with no
-  frame found queued. A frame found queued after such a take is a miss: the limit steps back
-  below that offset and does not reach it again in the stream. It never passes the GPU's room
-  (the period less the slowest of the last 32 GPU frames and 3 ms) and resets with the GPU
-  readings. A queued frame after a stalled present, a drained wait or stopped drains is no miss.
-  **Where it helps:** only where the GPU's room is past 10 ms. With the GPU at 384 MHz
-  composition took 4.15 ms (issue 30), which puts the room near 9.5 ms: the take already sits
-  at the room and the limit never moves. At 768 MHz and up the room is about 11.5 to 12.3 ms.
+- **The late take finds its margin.** The take sits where the GPU's slowest recent frame plus a
+  margin remain before the vblank. The margin was 3 ms, with the take at most 10 ms into the
+  refresh. The round ran about 58,000 frames with 3.0 to 3.3 ms left, at 307 and 460 MHz, and
+  none was found queued (NOTES, 2026-11-29), so 3 ms is where the margin starts. It shrinks
+  0.25 ms after 600 presents in a row with no frame found queued, down to 1 ms. A frame found
+  queued after such a take is a miss: the margin widens past the one that missed, never over
+  3 ms, and does not shrink to it again in the stream. It starts over with the stream and the
+  swapchain. A queued frame after a stalled present, a drained wait or stopped drains is no
+  miss. **Where it helps:** at every clock, by up to 2 ms: each step puts the take 0.25 ms
+  later. **What it costs:** unless the 1 ms floor holds, the search ends in a miss, which
+  shows one picture a refresh late and holds the next frame for two vblanks. What the console
+  finds decides the margin a release carries. A GPU clock changed mid-stream brings misses
+  the margin is charged for: set the clocks before the launch.
 - **The take does not move for the arrivals.** The host's frame clock and the panel's drift
   apart, so the arrivals walk through the refresh. While their band sits on the take, some
   pictures show a refresh late and others never. The round's build moved the take before the
   band then. Every frame latches at the vblank after its take, so the move showed no picture
   sooner and sent each one the take would have caught a refresh later: at 1785 MHz, 16.7 ms
   more to the glass for 4 pictures in 600 no longer replaced (NOTES, 2026-11-29). The take
-  stays at the limit. `present[10s]` still reports the band, by PR 15's estimate
+  stays as late as the margin allows. `present[10s]` still reports the band, by PR 15's estimate
   (`pf-nx-vk/src/arrivals.rs`).
 - **End to end runs to the vblank.** The figure and the display stage ended at the present
   call, so a take early in the refresh read as less delay than the glass showed. Both now end
@@ -305,8 +310,8 @@ microseconds a datagram, so what counts is how many datagrams cross it.
 
 | Run | Read | Pass |
 | --- | --- | --- |
-| Lowest latency, no marker | `present[10s]`: `limit … ms, N later, N missed, N queued after a stall, GPU room …`, then `arrivals at … ms in a … ms band`; `unseen (replaced)` and end to end in `stats:` | no run of misses; end to end no higher than with `espera-fixa` |
-| The same with `espera-fixa` | the same lines, `limit fixed at 10.00 ms` | the baseline |
+| Lowest latency, no marker, clocks set before the launch, ten minutes | `present[10s]`: `margin … ms, N shorter, N missed, N queued after a stall, GPU room …`, `picture taken`, then `arrivals at … ms in a … ms band`; `unseen (replaced)` and end to end in `stats:` | the margin settles with a few misses at most and none after; end to end lower than with `espera-fixa` |
+| The same with `espera-fixa` | the same lines, `margin fixed at 3.00 ms, take at most 10.00 ms` | the baseline |
 | Smoothness, Automatic | `video presentation priority=Smooth { buffer: 1 }`; `decode to present` per window | 59 or 60 presented; decode to present 14 to 22 ms by the clocks |
 | `teto-mbps` at 20, 15, 12, 10 | `automatic bitrate ceiling max_mbps=… from_marker=true`; round trip, end to end, skipped pictures, core 3 in Status Monitor, and the eye | the lowest rate whose picture is still good |
 | `nivel-gpu` at 384, then 460, no overclock tool | `handheld gpu level set gpu_mhz=… configuration=… before=…` or `… refused`; the GPU in `lifecycle:` and `stats:`; `compose on the gpu`, `GPU room`, `picture taken`, end to end; the battery's drain if at hand | the GPU reads the level asked; composition shorter and the take later than without the file |

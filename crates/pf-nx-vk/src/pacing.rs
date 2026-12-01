@@ -8,17 +8,18 @@
 //! the next frame wait two vblanks. A wait that times out paces that frame on the acquire; a run
 //! of them, every frame after.
 //!
-//! [`Pacing::Late`] also sleeps into the refresh before the picture is taken: up to a limit the
-//! stream finds (`Limit`), never past the GPU's slowest recent frame plus `MARGIN` before the
-//! vblank. The take never moves earlier: every frame latches at the vblank after its take, so an
-//! earlier one shows no picture sooner and sends those it would have caught a refresh later.
+//! [`Pacing::Late`] also sleeps into the refresh before the picture is taken, until the GPU's
+//! slowest recent frame plus a margin remain before the vblank. The margin starts at `MARGIN` and
+//! the stream finds how short it can be (`Margin`). The take never moves earlier: every frame
+//! latches at the vblank after its take, so an earlier one shows no picture sooner and sends
+//! those it would have caught a refresh later.
 //!
 //! Only a stream paces on the vblank. The menu paces on the acquire: its frames carry no picture
 //! whose lateness counts, and the two frames queued hide the slow ones a tab change draws, which
 //! with one queued each repeat a refresh.
 //!
 //! `present[10s]` logs the waits, acquires and presents, the frames found queued, where the
-//! picture was taken, the limit, the arrivals, and the quick acquires after a stall.
+//! picture was taken, the margin, the arrivals, and the quick acquires after a stall.
 
 use std::time::{Duration, Instant};
 
@@ -34,21 +35,25 @@ pub enum Pacing {
     Vblank,
     /// One present after each vblank, the picture taken as late as the stream proves safe.
     Late,
-    /// As [`Pacing::Late`], the take at most `START` into the refresh: the A/B baseline for the
-    /// limit the stream finds.
+    /// As [`Pacing::Late`] with the margin kept at `MARGIN` and the take at most `FIXED_CAP` into
+    /// the refresh: the A/B baseline for the margin the stream finds.
     Fixed,
 }
 
-/// Room past the GPU's slowest recent frame for recording, the submit, the present's IPC and a
-/// GPU that starts behind a decode lane's copy. A picture past the vblank waits a whole refresh.
-/// A present further than this past its take stalled, and tells nothing about the limit.
+/// Where the margin starts, and where [`Pacing::Fixed`] keeps it: room past the GPU's slowest
+/// recent frame for recording, the submit, the present's IPC and a GPU that starts behind a
+/// decode lane's copy. A picture past the vblank waits a whole refresh. A present further than
+/// this past its take stalled, and tells nothing about the margin.
 const MARGIN: Duration = Duration::from_millis(3);
-/// Where the limit starts, and where [`Pacing::Fixed`] keeps it.
-const START: Duration = Duration::from_millis(10);
-/// How far the limit moves at a time: wider than the take's own jitter of about 0.1 ms, so a
-/// miss names one offset.
+/// The shortest the margin gets. Recording, the submit and the present take most of a
+/// millisecond, and a present that returns past the vblank leaves no frame queued to count.
+const FLOOR: Duration = Duration::from_millis(1);
+/// The latest [`Pacing::Fixed`] takes its picture.
+const FIXED_CAP: Duration = Duration::from_millis(10);
+/// How far the margin moves at a time: wider than the take's own jitter of about 0.1 ms, so a
+/// miss names one margin.
 const STEP: Duration = Duration::from_micros(250);
-/// Clean presents at the limit before it moves later, about ten seconds at 60 Hz: an offset that
+/// Clean presents at the margin before it shrinks, about ten seconds at 60 Hz: a margin that
 /// misses one present in 200 shows a miss within a run 19 times in 20.
 const RUN: u32 = 600;
 /// GPU readings the budget looks back over, about half a second; it sleeps only once it has all.
@@ -86,73 +91,72 @@ pub(crate) struct Pace {
     quiet: u32,
     /// Quick acquires since a stall emptied the queue, while the run lasts.
     burst: Option<usize>,
-    /// The latest the late take may sit, found since the GPU readings last reset.
-    limit: Limit,
+    /// The room the late take leaves before the vblank, found since the stream last changed.
+    margin: Margin,
     /// The GPU's room at the last take, for the report.
     last_room: Option<Duration>,
-    /// This frame's take, when it sat at the limit.
-    this: Option<AtLimit>,
+    /// This frame's take, when it was a late one.
+    this: Option<Taken>,
     /// The last frame's, judged at this frame's present.
-    prev: Option<AtLimit>,
+    prev: Option<Taken>,
     /// Where in the refresh the latency intent's pictures arrive, for the report.
     arrivals: Arrivals,
     window: Window,
 }
 
-/// The latest the take may sit after the vblank, found in the stream. It starts at [`START`]. A
-/// run of [`RUN`] clean presents taken at it moves it [`STEP`] later, never past the GPU's room. A
-/// miss steps it back below the offset that missed, and it never reaches that offset again.
+/// The room the late take leaves between the GPU's slowest recent frame and the vblank, found in
+/// the stream. It starts at [`MARGIN`]. A run of [`RUN`] clean presents taken at it shrinks it by
+/// [`STEP`], never under [`FLOOR`]. A miss widens it past the margin that missed, never over
+/// [`MARGIN`], and it does not shrink to that margin again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Limit {
+struct Margin {
     at: Duration,
-    /// The earliest offset that missed.
+    /// The widest margin that missed.
     missed: Option<Duration>,
     /// Clean presents at `at` since the run last ended.
     clean: u32,
 }
 
-impl Limit {
+impl Margin {
     const fn new() -> Self {
         Self {
-            at: START,
+            at: MARGIN,
             missed: None,
             clean: 0,
         }
     }
 
-    /// A present taken at the limit latched in time, with `room` the GPU's latest. `true` when
-    /// that ends a run and the limit moves later.
-    fn clean(&mut self, room: Duration) -> bool {
+    /// A present taken at the margin latched in time. `true` when that ends a run and the margin
+    /// shrinks.
+    fn clean(&mut self) -> bool {
         self.clean += 1;
         if self.clean < RUN {
             return false;
         }
         self.clean = 0;
-        let next = self.at + STEP;
-        if next > room || self.missed.is_some_and(|m| next >= m) {
+        let next = self.at.saturating_sub(STEP);
+        if next < FLOOR || self.missed.is_some_and(|m| next <= m) {
             return false;
         }
         self.at = next;
         true
     }
 
-    /// A present taken at `at` missed its vblank.
-    fn miss(&mut self, at: Duration) {
-        self.missed = Some(self.missed.map_or(at, |m| m.min(at)));
-        self.at = self.at.min(at.saturating_sub(STEP));
+    /// A present taken with `margin` left missed its vblank.
+    fn miss(&mut self, margin: Duration) {
+        self.missed = Some(self.missed.map_or(margin, |m| m.max(margin)));
+        self.at = self.at.max(margin + STEP).min(MARGIN);
         self.clean = 0;
     }
 }
 
-/// A take at the limit, judged by the next present.
+/// A late take, judged by the next present.
 #[derive(Clone, Copy)]
-struct AtLimit {
-    /// The limit, after the vblank.
-    at: Duration,
-    /// The vblank plus `at`.
+struct Taken {
+    /// The margin the take left.
+    margin: Duration,
+    /// When the take was due.
     target: Instant,
-    /// The GPU's latest at the take.
-    room: Duration,
     /// Its present came more than [`MARGIN`] after `target`.
     stalled: bool,
 }
@@ -172,8 +176,8 @@ struct Window {
     drained: u32,
     timeouts: u32,
     bursts: [u32; BURST_MAX + 1],
-    /// The limit's steps later, its misses, and the frames queued after a stall.
-    later: u32,
+    /// The margin's steps shorter, its misses, and the frames queued after a stall.
+    shorter: u32,
     missed: u32,
     stalled: u32,
 }
@@ -196,7 +200,7 @@ impl Pace {
             drains: true,
             quiet: 0,
             burst: None,
-            limit: Limit::new(),
+            margin: Margin::new(),
             last_room: None,
             this: None,
             prev: None,
@@ -251,8 +255,8 @@ impl Pace {
                 "a stream paced on the vblank, one frame queued at most, the picture taken late; the menu by the acquire"
             }
             (Pacing::Fixed, true) => {
-                "a stream paced on the vblank, one frame queued at most, the picture taken late at a fixed limit; \
-                 the menu by the acquire"
+                "a stream paced on the vblank, one frame queued at most, the picture taken late at the fixed \
+                 margin; the menu by the acquire"
             }
         };
         match &self.refused {
@@ -267,11 +271,17 @@ impl Pace {
         self.gpu_n += 1;
     }
 
-    /// Forgets what the late take learned: the GPU readings, the limit and the arrivals. The
+    /// Forgets the GPU readings: the frames compose something else, and the readings say nothing
+    /// of its cost. The picture is taken at the vblank until they fill again.
+    pub fn reset_gpu(&mut self) {
+        self.gpu_n = 0;
+    }
+
+    /// Forgets what the late take learned: the GPU readings, the margin and the arrivals. The
     /// stream, or the size the frames are drawn at, changed.
     pub fn reset_take(&mut self) {
         self.gpu_n = 0;
-        self.limit = Limit::new();
+        self.margin = Margin::new();
         self.this = None;
         self.prev = None;
         self.arrivals.reset();
@@ -339,25 +349,28 @@ impl Pace {
         }
     }
 
-    /// Late pacing: sleeps after `vblank` until the limit, or earlier where the GPU's room asks.
-    /// Notes where in the refresh the picture is taken either way.
+    /// Late pacing: sleeps after `vblank` until the GPU's room ends. Notes where in the refresh
+    /// the picture is taken either way.
     pub fn take(&mut self, vblank: Instant, period: Duration) {
-        let limit = match self.pacing {
-            Pacing::Late => Some(self.limit.at),
-            Pacing::Fixed => Some(START),
+        let margin = match self.pacing {
+            Pacing::Late => Some(self.margin.at),
+            Pacing::Fixed => Some(MARGIN),
             Pacing::Acquire | Pacing::Vblank => None,
         };
-        self.last_room = self.room(period);
-        if let (Some(limit), Some(room)) = (limit, self.last_room) {
-            let at = limit.min(room);
+        self.last_room = margin.and_then(|m| self.room(period, m));
+        if let (Some(margin), Some(room)) = (margin, self.last_room) {
+            let at = if self.pacing == Pacing::Fixed {
+                room.min(FIXED_CAP)
+            } else {
+                room
+            };
             let target = vblank + at;
             if let Some(rest) = target.checked_duration_since(Instant::now()) {
                 std::thread::sleep(rest);
             }
-            self.this = (at == limit).then_some(AtLimit {
-                at,
+            self.this = Some(Taken {
+                margin,
                 target,
-                room,
                 stalled: false,
             });
         }
@@ -365,13 +378,13 @@ impl Pace {
     }
 
     /// The latest the take can sit for the GPU: the period less the slowest recent GPU frame and
-    /// [`MARGIN`]. `None` until the readings fill, or with no room left.
-    fn room(&self, period: Duration) -> Option<Duration> {
+    /// `margin`. `None` until the readings fill, or with no room left.
+    fn room(&self, period: Duration, margin: Duration) -> Option<Duration> {
         if self.gpu_n < GPU_FRAMES {
             return None;
         }
         let worst = Duration::from_micros(u64::from(self.gpu.iter().copied().max()?));
-        period.checked_sub(worst + MARGIN)
+        period.checked_sub(worst + margin)
     }
 
     /// Call right after the present returns, `took` after it began: reads whether it found a
@@ -396,12 +409,13 @@ impl Pace {
         push(&mut self.window.present, took);
     }
 
-    /// A frame taken at the limit and still queued at the next present, also taken at the limit,
-    /// missed its vblank. Nothing is judged across a drained wait or once drains stop, and a frame
-    /// whose present stalled is no miss. [`Pacing::Fixed`] counts misses and keeps its limit.
+    /// A frame taken late and still queued at the next present, also taken late, missed its
+    /// vblank. Nothing is judged where no queue can be read, across a drained wait or once drains
+    /// stop, and a frame whose present stalled is no miss. [`Pacing::Fixed`] counts misses and
+    /// keeps its margin.
     fn judge(&mut self, behind: bool) {
         let now = Instant::now();
-        let this = self.this.take().map(|t| AtLimit {
+        let this = self.this.take().map(|t| Taken {
             stalled: now > t.target + MARGIN,
             ..t
         });
@@ -409,14 +423,14 @@ impl Pace {
         let (Some(prev), Some(this)) = (prev, this) else {
             return;
         };
-        if this.stalled || self.drained || !self.drains {
+        if self.queued.is_none() || this.stalled || self.drained || !self.drains {
             return;
         }
         let late = self.pacing == Pacing::Late;
         match (behind, prev.stalled) {
             (false, false) => {
-                if late && self.limit.clean(this.room) {
-                    self.window.later += 1;
+                if late && self.margin.clean() {
+                    self.window.shorter += 1;
                 }
             }
             (false, true) => {}
@@ -424,7 +438,7 @@ impl Pace {
             (true, false) => {
                 self.window.missed += 1;
                 if late {
-                    self.limit.miss(prev.at);
+                    self.margin.miss(prev.margin);
                 }
             }
         }
@@ -451,9 +465,13 @@ impl Pace {
             "{} missed, {} queued after a stall, GPU room {room}",
             w.missed, w.stalled
         );
-        let limit = match (vblank, self.pacing) {
-            (true, Pacing::Late) => format!("; limit {:.2} ms, {} later, {judged}", ms(self.limit.at), w.later),
-            (true, Pacing::Fixed) => format!("; limit fixed at {:.2} ms, {judged}", ms(START)),
+        let margin = match (vblank, self.pacing) {
+            (true, Pacing::Late) => format!("; margin {:.2} ms, {} shorter, {judged}", ms(self.margin.at), w.shorter),
+            (true, Pacing::Fixed) => format!(
+                "; margin fixed at {:.2} ms, take at most {:.2} ms, {judged}",
+                ms(MARGIN),
+                ms(FIXED_CAP)
+            ),
             _ => String::new(),
         };
         let arrivals = self
@@ -466,7 +484,7 @@ impl Pace {
         let line = format!(
             "present[{}s]: {} frames {mode}; vblank wait {}, {} timed out; acquire {}, {} under 1 ms; present {}; \
              {} found a frame queued, {} drained; picture taken {} after the vblank; quick acquires after a stall \
-             0:{} 1:{} 2:{} 3:{} {}+:{}{limit}{arrivals}",
+             0:{} 1:{} 2:{} 3:{} {}+:{}{margin}{arrivals}",
             WINDOW.as_secs(),
             w.frames,
             spread(&mut w.wait),
@@ -552,69 +570,71 @@ mod tests {
     }
 
     /// The GPU's room leaves the slowest of the last readings plus the margin, and is none until
-    /// the readings fill or with no room left.
+    /// the readings fill or with no room left. Forgetting the readings keeps the margin.
     #[test]
     fn room_leaves_the_slowest_frame_and_the_margin() {
         let mut pace = Pace::new(None, None);
-        assert_eq!(pace.room(PERIOD), None);
+        assert_eq!(pace.room(PERIOD, MARGIN), None);
         for _ in 0..GPU_FRAMES {
             pace.note_gpu(6_000);
         }
         pace.note_gpu(6_700);
-        assert_eq!(pace.room(PERIOD), Some(PERIOD - Duration::from_micros(6_700) - MARGIN));
+        let slowest = Duration::from_micros(6_700);
+        assert_eq!(pace.room(PERIOD, MARGIN), Some(PERIOD - slowest - MARGIN));
+        assert_eq!(pace.room(PERIOD, FLOOR), Some(PERIOD - slowest - FLOOR));
+        pace.margin.at = FLOOR;
+        pace.reset_gpu();
+        assert_eq!((pace.room(PERIOD, FLOOR), pace.margin.at), (None, FLOOR));
         pace.reset_take();
-        assert_eq!(pace.room(PERIOD), None);
+        assert_eq!(pace.margin, Margin::new());
         for _ in 0..GPU_FRAMES {
             pace.note_gpu(15_000);
         }
-        assert_eq!(pace.room(PERIOD), None);
+        assert_eq!(pace.room(PERIOD, MARGIN), None);
     }
 
-    const ROOM: Duration = Duration::from_millis(13);
-
-    /// A run of clean presents moves the limit one step later; one short of a run does not.
+    /// A run of clean presents shrinks the margin one step; one short of a run does not.
     #[test]
-    fn the_limit_walks_later_on_clean_presents() {
-        let mut limit = Limit::new();
+    fn the_margin_shrinks_on_clean_presents() {
+        let mut margin = Margin::new();
         for _ in 1..RUN {
-            assert!(!limit.clean(ROOM));
+            assert!(!margin.clean());
         }
-        assert!(limit.clean(ROOM));
-        assert_eq!(limit.at, START + STEP);
+        assert!(margin.clean());
+        assert_eq!(margin.at, MARGIN - STEP);
     }
 
-    /// A miss steps the limit back below the offset that missed, and no run reaches it again,
-    /// at the start as anywhere.
+    /// A miss widens the margin past the one that missed, and no run shrinks it to that again.
+    /// It never grows past where it starts.
     #[test]
-    fn a_miss_steps_back_for_good() {
-        let mut limit = Limit::new();
+    fn a_miss_widens_for_good() {
+        let mut margin = Margin::new();
         for _ in 0..RUN * 2 {
-            limit.clean(ROOM);
+            margin.clean();
         }
-        assert_eq!(limit.at, START + STEP * 2);
-        limit.miss(limit.at);
-        assert_eq!(limit.at, START + STEP);
+        assert_eq!(margin.at, MARGIN - STEP * 2);
+        margin.miss(margin.at);
+        assert_eq!(margin.at, MARGIN - STEP);
         for _ in 0..RUN * 20 {
-            limit.clean(ROOM);
+            margin.clean();
         }
-        assert_eq!(limit.at, START + STEP);
-        limit.miss(START);
-        assert_eq!(limit.at, START - STEP);
+        assert_eq!(margin.at, MARGIN - STEP);
+        margin.miss(MARGIN);
+        assert_eq!(margin.at, MARGIN);
         for _ in 0..RUN * 20 {
-            limit.clean(ROOM);
+            margin.clean();
         }
-        assert_eq!(limit.at, START - STEP);
+        assert_eq!(margin.at, MARGIN);
     }
 
-    /// The limit never walks past the GPU's room.
+    /// The margin never shrinks under the floor.
     #[test]
-    fn the_limit_never_passes_the_gpu_room() {
-        let mut limit = Limit::new();
-        let room = START + STEP + STEP / 2;
-        for _ in 0..RUN * 20 {
-            limit.clean(room);
+    fn the_margin_stops_at_the_floor() {
+        let mut margin = Margin::new();
+        for _ in 0..RUN * 40 {
+            margin.clean();
         }
-        assert_eq!(limit.at, START + STEP);
+        assert_eq!(margin.at, FLOOR);
     }
 
     thread_local! {
@@ -627,9 +647,12 @@ mod tests {
         true
     }
 
-    /// A stream paced on the vblank, `pacing`, with GPU readings that leave 12.7 ms of room.
-    fn streaming(pacing: Pacing) -> Pace {
-        let mut pace = Pace::new(Some(Vsync { clear, wait: at_once }), Some(queued));
+    /// GPU readings of 1 ms: at the starting margin the room is 12.7 ms.
+    const SLOWEST: Duration = Duration::from_millis(1);
+
+    /// A stream paced on the vblank, `pacing`, reading its queue through `queued`.
+    fn streaming(pacing: Pacing, queued: Option<fn() -> bool>) -> Pace {
+        let mut pace = Pace::new(Some(Vsync { clear, wait: at_once }), queued);
         pace.set(pacing);
         pace.set_streaming(true);
         for _ in 0..GPU_FRAMES {
@@ -638,76 +661,85 @@ mod tests {
         pace
     }
 
-    /// One frame taken at its limit, its present `late` past the take, finding a frame queued
-    /// when `found`. Its present judges the frame before it.
+    /// One frame taken where its pacing puts it, its present `late` past the take, finding a
+    /// frame queued when `found`. Its present judges the frame before it.
     fn frame(pace: &mut Pace, late: Duration, found: bool) {
         pace.wait(PERIOD);
         let at = if pace.pacing == Pacing::Fixed {
-            START
+            FIXED_CAP
         } else {
-            pace.limit.at
+            PERIOD - SLOWEST - pace.margin.at
         };
         pace.take(Instant::now() - at - late, PERIOD);
         QUEUED.with(|q| q.set(found));
         pace.presented(Duration::ZERO);
     }
 
-    /// Clean presents walk the limit later; a frame taken there and still queued at the next
-    /// present steps it back; a new stream starts it over.
+    /// Clean presents shrink the margin; a frame taken at it and still queued at the next
+    /// present widens it again; a new stream starts it over.
     #[test]
     fn a_frame_queued_after_a_late_take_is_a_miss() {
-        let mut pace = streaming(Pacing::Late);
+        let mut pace = streaming(Pacing::Late, Some(queued));
         for _ in 0..=RUN {
             frame(&mut pace, Duration::ZERO, false);
         }
-        assert_eq!((pace.limit.at, pace.window.later), (START + STEP, 1));
+        assert_eq!((pace.margin.at, pace.window.shorter), (MARGIN - STEP, 1));
         frame(&mut pace, Duration::ZERO, false);
         frame(&mut pace, Duration::ZERO, true);
-        assert_eq!((pace.limit.at, pace.window.missed), (START, 1));
-        assert_eq!(pace.limit.missed, Some(START + STEP));
+        assert_eq!((pace.margin.at, pace.window.missed), (MARGIN, 1));
+        assert_eq!(pace.margin.missed, Some(MARGIN - STEP));
         pace.reset_take();
-        assert_eq!(pace.limit, Limit::new());
+        assert_eq!(pace.margin, Margin::new());
+    }
+
+    /// Where no queue can be read a miss would go unseen, so the margin stays.
+    #[test]
+    fn no_queue_to_read_keeps_the_margin() {
+        let mut pace = streaming(Pacing::Late, None);
+        for _ in 0..=RUN * 2 {
+            frame(&mut pace, Duration::ZERO, false);
+        }
+        assert_eq!(pace.margin, Margin::new());
     }
 
     /// The frame after a miss waits two vblanks: queued or not, it judges nothing, and once the
     /// drains stop nothing is judged at all.
     #[test]
     fn a_drained_wait_judges_nothing() {
-        let mut pace = streaming(Pacing::Late);
+        let mut pace = streaming(Pacing::Late, Some(queued));
         frame(&mut pace, Duration::ZERO, false);
         frame(&mut pace, Duration::ZERO, true);
-        assert_eq!((pace.limit.at, pace.window.missed), (START - STEP, 1));
+        assert_eq!((pace.margin.missed, pace.window.missed), (Some(MARGIN), 1));
         frame(&mut pace, Duration::ZERO, true);
         assert!(!pace.drains);
         frame(&mut pace, Duration::ZERO, true);
         frame(&mut pace, Duration::ZERO, false);
-        assert_eq!(
-            (pace.limit.at, pace.limit.clean, pace.window.missed),
-            (START - STEP, 0, 1)
-        );
+        assert_eq!((pace.margin.at, pace.margin.clean, pace.window.missed), (MARGIN, 0, 1));
     }
 
-    /// A frame whose present came more than the margin after its take is no miss, and a present
-    /// that stalled judges nothing.
+    /// A frame whose present came more than the starting margin after its take is no miss, and a
+    /// present that stalled judges nothing.
     #[test]
     fn a_stalled_present_is_no_miss() {
-        let mut pace = streaming(Pacing::Late);
+        let mut pace = streaming(Pacing::Late, Some(queued));
         let stall = MARGIN + Duration::from_millis(1);
         frame(&mut pace, stall, false);
         frame(&mut pace, Duration::ZERO, true);
         assert_eq!((pace.window.missed, pace.window.stalled), (0, 1));
         frame(&mut pace, Duration::ZERO, false);
         frame(&mut pace, stall, true);
-        assert_eq!((pace.limit, pace.window.missed), (Limit::new(), 0));
+        assert_eq!((pace.margin, pace.window.missed), (Margin::new(), 0));
     }
 
-    /// The fixed take counts its misses and keeps its limit.
+    /// The fixed take counts its misses and keeps its margin, through clean runs too.
     #[test]
-    fn fixed_pacing_counts_misses_but_keeps_its_limit() {
-        let mut pace = streaming(Pacing::Fixed);
-        frame(&mut pace, Duration::ZERO, false);
+    fn fixed_pacing_counts_misses_but_keeps_its_margin() {
+        let mut pace = streaming(Pacing::Fixed, Some(queued));
+        for _ in 0..=RUN {
+            frame(&mut pace, Duration::ZERO, false);
+        }
         frame(&mut pace, Duration::ZERO, true);
-        assert_eq!((pace.limit, pace.window.missed), (Limit::new(), 1));
+        assert_eq!((pace.margin, pace.window.missed), (Margin::new(), 1));
     }
 
     /// Paced by the acquire, a stall starts a run that ends at the first blocked acquire.
