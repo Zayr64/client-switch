@@ -6,6 +6,7 @@
 //! does.
 #![cfg(any(target_os = "linux", target_os = "horizon"))]
 
+mod arrivals;
 pub mod device;
 pub mod in_place;
 pub mod output;
@@ -15,7 +16,6 @@ pub mod pipelines;
 pub mod presenter;
 #[cfg(feature = "pyrowave")]
 pub mod pyro;
-mod steer;
 mod timer;
 pub mod ui;
 pub mod util;

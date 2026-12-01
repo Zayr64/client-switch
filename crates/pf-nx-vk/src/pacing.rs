@@ -10,7 +10,8 @@
 //!
 //! [`Pacing::Late`] also sleeps into the refresh before the picture is taken: up to a limit the
 //! stream finds (`Limit`), never past the GPU's slowest recent frame plus `MARGIN` before the
-//! vblank, and under the latency intent clear of the pictures' arrivals (`steer`).
+//! vblank. The take never moves earlier: every frame latches at the vblank after its take, so an
+//! earlier one shows no picture sooner and sends those it would have caught a refresh later.
 //!
 //! Only a stream paces on the vblank. The menu paces on the acquire: its frames carry no picture
 //! whose lateness counts, and the two frames queued hide the slow ones a tab change draws, which
@@ -21,8 +22,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::arrivals::Arrivals;
 use crate::device::Vsync;
-use crate::steer::Steer;
 
 /// How the loop meets the vblank. Without a vsync event every mode paces on the acquire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +34,8 @@ pub enum Pacing {
     Vblank,
     /// One present after each vblank, the picture taken as late as the stream proves safe.
     Late,
-    /// As [`Pacing::Late`], the take at most `START` into the refresh and never steered: the A/B
-    /// baseline for the limit the stream finds.
+    /// As [`Pacing::Late`], the take at most `START` into the refresh: the A/B baseline for the
+    /// limit the stream finds.
     Fixed,
 }
 
@@ -93,10 +94,8 @@ pub(crate) struct Pace {
     this: Option<AtLimit>,
     /// The last frame's, judged at this frame's present.
     prev: Option<AtLimit>,
-    /// Where the latency intent takes its picture against the arrivals.
-    steer: Steer,
-    /// The slot runs the latency intent: the take keeps clear of the arrivals.
-    steering: bool,
+    /// Where in the refresh the latency intent's pictures arrive, for the report.
+    arrivals: Arrivals,
     window: Window,
 }
 
@@ -201,8 +200,7 @@ impl Pace {
             last_room: None,
             this: None,
             prev: None,
-            steer: Steer::new(),
-            steering: false,
+            arrivals: Arrivals::new(),
             window: Window {
                 wait: samples(),
                 acquire: samples(),
@@ -276,7 +274,7 @@ impl Pace {
         self.limit = Limit::new();
         self.this = None;
         self.prev = None;
-        self.steer.reset();
+        self.arrivals.reset();
     }
 
     /// Waits for the next vblank when the loop paces on it: the instant it came, where the wait
@@ -334,17 +332,15 @@ impl Pace {
     }
 
     /// The pictures that reached the slot since the last take, against the vblank at `vblank`.
-    /// `latency`: the slot runs newest wins, and the late take keeps clear of them.
+    /// `latency`: the slot runs newest wins, the intent whose arrivals the report reads.
     pub fn arrived(&mut self, vblank: Instant, period: Duration, arrivals: &[Instant], latency: bool) {
-        self.steering = latency;
         if latency {
-            self.steer.note(vblank, period, arrivals);
+            self.arrivals.note(vblank, period, arrivals);
         }
     }
 
-    /// Late pacing: sleeps after `vblank` until the limit, or earlier where the GPU's room or,
-    /// under the latency intent, the arrivals ask. Notes where in the refresh the picture is taken
-    /// either way.
+    /// Late pacing: sleeps after `vblank` until the limit, or earlier where the GPU's room asks.
+    /// Notes where in the refresh the picture is taken either way.
     pub fn take(&mut self, vblank: Instant, period: Duration) {
         let limit = match self.pacing {
             Pacing::Late => Some(self.limit.at),
@@ -353,12 +349,7 @@ impl Pace {
         };
         self.last_room = self.room(period);
         if let (Some(limit), Some(room)) = (limit, self.last_room) {
-            let latest = limit.min(room);
-            let at = if self.steering && self.pacing == Pacing::Late {
-                self.steer.offset(latest)
-            } else {
-                latest
-            };
+            let at = limit.min(room);
             let target = vblank + at;
             if let Some(rest) = target.checked_duration_since(Instant::now()) {
                 std::thread::sleep(rest);
@@ -466,8 +457,8 @@ impl Pace {
             _ => String::new(),
         };
         let arrivals = self
-            .steer
-            .summary(self.steering && self.pacing == Pacing::Late)
+            .arrivals
+            .summary()
             .filter(|_| vblank)
             .map_or_else(String::new, |s| format!("; {s}"));
         let w = &mut self.window;
