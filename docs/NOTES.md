@@ -245,3 +245,34 @@ record their clocks; the numbers below are under that profile unless an item say
     median, 113 at most; the pad at 46, 100 at most.
   - Opening the sys-clk overlay mid-stream stalled the stream for 2 to 6 s each time (round
     trip up to 760 ms), and Automatic restarted at 5 to 10 Mb/s.
+- The second latency round, handheld on Wi-Fi at GPU 307 MHz with the clocks set before the
+  launch: three streams at CPU 1020 MHz, one at 1785 MHz with `teto-mbps` 40, and the probe at
+  stock clocks (title at `0477ac2`, 2026-12-01; the logs are on PR 38).
+  - The margin went from 3.00 to 1.00 ms in 80 to 90 s in three sessions and the take from 8.5
+    to 10.5 ms, with no miss and no frame found queued over about 60,000 frames at 1.00 ms.
+    The display stage's median stayed where `espera-fixa` has it, 14.7 against 14.4 ms: the
+    wait for the vblank fell from 7.3 to 5.3 ms and the wait for the take rose by as much. A
+    later take gains a refresh only for a picture that arrives in the 2 ms it adds.
+  - Probe check 7, over loopback: a read of an empty socket 24 microseconds and a poll 36; a
+    datagram of 64, 1454 and 8000 bytes sent in 82, 69 and 94 and read in 62, 70 and 105; 32
+    datagrams of 1454 bytes in one `recvmmsg` 2,207 a call, 69 a datagram; a mebibyte of TCP
+    in 8.2 ms through 29 reads, or 24.5 ms through 722 reads of 1454 bytes, 34 a read.
+  - In a stream at 1020 MHz a receive call took 154 microseconds and 284 more a datagram (114
+    windows, 4 to 14 datagrams a call), and about 165 a datagram at 1785 MHz. The network
+    stage is that cost times the datagrams a frame: 9.1 ms against 10.0 ms measured at 16 Mb/s,
+    7.7 against 7.5 ms at 11 Mb/s.
+  - A `sendto` took 1.1 to 2.8 ms, 0.71 of the receive call's time at every rate, on a line
+    through zero. The uplink was 202 sends a second: motion 103, the pad 40, core's own 71.
+  - The title's threads used 17% of one core between them: main 7%, a tokio worker 6%, the
+    video pump 2%, the demux and the audio writer 1% each. The graphics driver service took
+    598 requests a second at 77 microseconds, 4.6% of the window, and every other service 729
+    at 78, 5.7%. The split by device read zero: the service's descriptors are not small
+    numbers.
+  - One start of ten ran slow. The bring-up ramp's first step delivered nothing, and core fell
+    back to its burst at the 320 Mb/s this title asked for: 27,356 datagrams in 800 ms, 1,447
+    of them arriving over 1,467 ms. Core set a wall at 7.9 Mb/s and lifted it an eighth at
+    each re-probe, eight minutes to 12.7 Mb/s.
+  - With `teto-mbps` 40 at CPU 1785 MHz Automatic ran at 29 to 34 Mb/s. End to end p50 was 26
+    ms under 22 Mb/s, 30 to 31 ms from 22 to 30 and 37 ms above it; the round trip went from
+    5.8 to 9.5 ms.
+  - Audio: no silent underrun and 13 audible ones over the four sessions.
