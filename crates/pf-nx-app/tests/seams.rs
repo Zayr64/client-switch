@@ -141,6 +141,7 @@ fn a_system_call_window_splits_the_requests_by_kind() {
     };
     now.nv[0] = (3_000, 900_000_000);
     now.nv[1] = (2_400, 400_000_000);
+    now.nv_opens = 7;
     let line = now.window(&before, &sockets, &sockets_before, 10.0);
     assert!(
         line.starts_with("system calls 10.0s: 3000/s, 96% of the window | sockets: recvmmsg 120 (73.0%), sendto 130 (2.0%), poll 100 (5.0%) waiting"),
@@ -150,6 +151,7 @@ fn a_system_call_window_splits_the_requests_by_kind() {
         line.contains("graphics: gpu 300 (9.0%), nvdec 240 (4.0%), vic 0 (0.0%)"),
         "{line}"
     );
+    assert!(line.contains("other 0 (0.0%), 7 devices opened |"), "{line}");
     assert!(line.ends_with("the rest 2110 (3.0%)"), "{line}");
 }
 

@@ -142,6 +142,7 @@ impl Lifecycle for NxLifecycle {
             calls: c.calls,
             ns: c.ns,
             nv: c.nv,
+            nv_opens: c.nv_opens,
             poll_ns: c.poll_ns,
             send_to_ns: c.send_to_ns,
         })

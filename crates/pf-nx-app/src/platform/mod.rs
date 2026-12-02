@@ -428,6 +428,8 @@ pub struct SystemCalls {
     pub calls: u64,
     pub ns: u64,
     pub nv: [(u64, u64); 6],
+    /// Devices the title has opened at the graphics driver service, ever.
+    pub nv_opens: u64,
     pub poll_ns: u64,
     pub send_to_ns: u64,
 }
@@ -463,7 +465,7 @@ impl SystemCalls {
         let named_ns = read_ns + send_to_ns + poll_ns + nv.iter().map(|d| d.1).sum::<u64>();
         format!(
             "system calls {secs:.1}s: {:.0}/s, {:.0}% of the window | sockets: recvmmsg {}, sendto {}, poll {} waiting | \
-             graphics: gpu {}, nvdec {}, vic {}, events {} waiting, maps {}, other {} | the rest {}",
+             graphics: gpu {}, nvdec {}, vic {}, events {} waiting, maps {}, other {}, {} devices opened | the rest {}",
             rate(calls),
             share(ns),
             kind(reads, read_ns),
@@ -475,6 +477,7 @@ impl SystemCalls {
             kind(nv[3].0, nv[3].1),
             kind(nv[4].0, nv[4].1),
             kind(nv[5].0, nv[5].1),
+            self.nv_opens,
             kind(calls.saturating_sub(named_calls), ns.saturating_sub(named_ns)),
         )
     }

@@ -6,7 +6,7 @@
 
 use core::arch::asm;
 use core::ffi::{c_char, c_int, c_long, c_void};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 extern "C" {
@@ -584,8 +584,48 @@ static POLL_TICKS: AtomicU64 = AtomicU64::new(0);
 static SEND_TO_TICKS: AtomicU64 = AtomicU64::new(0);
 static NV_CALLS: [AtomicU64; NV_DEVICES] = [const { AtomicU64::new(0) }; NV_DEVICES];
 static NV_TICKS: [AtomicU64; NV_DEVICES] = [const { AtomicU64::new(0) }; NV_DEVICES];
-/// The device behind each of the service's descriptors, which it hands out from zero.
-static NV_FD_DEVICE: [AtomicU8; 64] = [const { AtomicU8::new(NV_OTHER as u8) }; 64];
+/// The descriptors the title has opened at the service, each with its device: a set bit 63,
+/// the descriptor shifted up eight bits, the device below. Zero is a free slot. The service's
+/// descriptors are not small numbers, so they cannot index a table.
+static NV_OPEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static NV_OPENS: AtomicU64 = AtomicU64::new(0);
+const NV_TAKEN: u64 = 1 << 63;
+
+fn nv_entry(fd: u32, device: usize) -> u64 {
+    NV_TAKEN | (u64::from(fd) << 8) | device as u64
+}
+
+/// The device `fd` was opened on; a descriptor never seen opening is [`NV_OTHER`].
+fn nv_device(fd: u32) -> usize {
+    let want = nv_entry(fd, 0) >> 8;
+    NV_OPEN
+        .iter()
+        .map(|slot| slot.load(Ordering::Relaxed))
+        .find(|entry| entry >> 8 == want)
+        .map_or(NV_OTHER, |entry| (entry & 0xff) as usize)
+}
+
+/// Notes that `fd` is open on `device`: over the slot a reused descriptor held, else in a free
+/// one. With every slot taken the descriptor goes unnoted.
+fn note_nv_open(fd: u32, device: usize) {
+    NV_OPENS.fetch_add(1, Ordering::Relaxed);
+    let (entry, want) = (nv_entry(fd, device), nv_entry(fd, 0) >> 8);
+    for slot in &NV_OPEN {
+        let held = slot.load(Ordering::Relaxed);
+        if held >> 8 == want {
+            slot.store(entry, Ordering::Relaxed);
+            return;
+        }
+    }
+    for slot in &NV_OPEN {
+        if slot
+            .compare_exchange(0, entry, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
 
 /// Every request the title's threads sent a system service since it started, and the time
 /// they spent in them. The system serves all of it on core 3, beside the network and the
@@ -597,6 +637,8 @@ pub struct SystemCalls {
     pub calls: u64,
     pub ns: u64,
     pub nv: [(u64, u64); NV_DEVICES],
+    /// Devices the title has opened at the graphics driver service.
+    pub nv_opens: u64,
     pub poll_ns: u64,
     pub send_to_ns: u64,
 }
@@ -611,6 +653,7 @@ pub fn system_calls() -> SystemCalls {
         calls: read(&IPC_CALLS),
         ns: ticks_to_ns(read(&IPC_TICKS)),
         nv,
+        nv_opens: read(&NV_OPENS),
         poll_ns: ticks_to_ns(read(&POLL_TICKS)),
         send_to_ns: ticks_to_ns(read(&SEND_TO_TICKS)),
     }
@@ -650,17 +693,13 @@ pub unsafe extern "C" fn __wrap_nvOpen(fd: *mut u32, path: *const c_char) -> u32
             b"/dev/nvmap" => NV_MAP,
             _ => NV_OTHER,
         };
-        if let Some(slot) = NV_FD_DEVICE.get(fd as usize) {
-            slot.store(device as u8, Ordering::Relaxed);
-        }
+        note_nv_open(fd, device);
     }
     rc
 }
 
 fn note_nv(fd: u32, start: u64) {
-    let device = NV_FD_DEVICE
-        .get(fd as usize)
-        .map_or(NV_OTHER, |d| usize::from(d.load(Ordering::Relaxed)));
+    let device = nv_device(fd);
     NV_TICKS[device].fetch_add(tick().wrapping_sub(start), Ordering::Relaxed);
     NV_CALLS[device].fetch_add(1, Ordering::Relaxed);
 }
