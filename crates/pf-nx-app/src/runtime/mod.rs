@@ -147,9 +147,6 @@ enum StreamOutcome {
     Quit(Option<ExitPlan>),
 }
 
-/// The startup link probe's burst: the connection test's proven-safe target.
-const ABR_PROBE_KBPS: u32 = 320_000;
-
 /// A file of this name in the data directory holds megabits a second: automatic bitrate's
 /// ceiling for this run, for the A/B. Outside [`CEILING_MBPS`] it is ignored. Past 20 is for a
 /// console whose CPU runs above stock, where a datagram costs the system less.
@@ -161,10 +158,11 @@ fn marker_mbps(content: &str) -> Option<u32> {
     content.trim().parse().ok().filter(|m| CEILING_MBPS.contains(m))
 }
 
-/// The two automatic-bitrate knobs punktfunk-core reads from the environment. Set before any
-/// thread exists: `set_var` is not thread-safe.
+/// Automatic bitrate's ceiling, which punktfunk-core reads from the environment. Set before any
+/// thread exists: `set_var` is not thread-safe. The startup probe's burst keeps core's own
+/// size, twice the stream's cap: a burst far past what the console drains, about 46 Mb/s at
+/// stock clocks, measures the console's backlog and leaves a wall far under the link.
 fn set_abr_env(max_mbps: u32) {
-    std::env::set_var("PUNKTFUNK_ABR_PROBE_KBPS", ABR_PROBE_KBPS.to_string());
     std::env::set_var("PUNKTFUNK_ABR_MAX_MBPS", max_mbps.to_string());
 }
 
