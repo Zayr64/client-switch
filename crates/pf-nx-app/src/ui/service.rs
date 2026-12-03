@@ -334,7 +334,8 @@ impl Service {
                 .or(h.mgmt_port)
                 .unwrap_or(DEFAULT_MGMT_PORT),
             can_wake: !online && !h.mac.is_empty(),
-            auto_wake_off: false,
+            // OK on a sleeping host wakes it only while Auto-wake is on.
+            auto_wake_off: !self.store.with(|s| s.settings.auto_wake),
             // This client has no per-host clipboard flag; see `ConsoleCmd::SetClipboard`.
             clipboard_sync: false,
             // The shell offers no Keep address row on this platform.
