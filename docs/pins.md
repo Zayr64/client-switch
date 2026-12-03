@@ -5,7 +5,7 @@
 | Pin | Value | What it fixes | Moves when |
 | --- | --- | --- | --- |
 | Rust nightly | `nightly-2026-10-04` (rustc 1.101.0, `db8f076d2`) | `-Z build-std` for the custom target; the legs were made against it | a std change is needed; re-run the probe |
-| punktfunk | `096d21d65` | `punktfunk-core`, `pf-client-core`, `pf-console-ui`, `pf-client-video`, `pf-l10n`, one rev for all | the shared crates change; one bump, all five |
+| punktfunk | `a27b4da73` | `punktfunk-core`, `pf-client-core`, `pf-console-ui`, `pf-client-video`, `pf-l10n`, one rev for all | the shared crates change; one bump, all five |
 | devkitA64 | `r30-1` (GCC 16.1.0, newlib 4.6.0) | the C compiler, newlib, libgcc's `pic` objects | devkitPro ships a new one: `-Syu` in the image fails until this moves |
 | libnx | `4.12.0-1` | crt0, sockets, threads, the services | with devkitA64 |
 | switch-tools | `1.13.1-1` | `elf2nro`, `nacptool`, `nxlink` | with devkitA64 |
@@ -25,15 +25,15 @@ twice. A skia-safe bump moves all three; `toolchain/skia/horizon.patch` is re-ma
 
 | What | Value | From | In the archive's name |
 | --- | --- | --- | --- |
-| skia-safe / skia-bindings | `0.153.3` | `Cargo.lock` | `{tag}` |
-| skia-bindings hash | `b7f043e0b1e2a850e702` | the crate's `.cargo_vcs_info.json` | head of `{key}` |
-| Skia | `m153-0.101.2` (rust-skia's fork) | the crate's `[package.metadata] skia`; its `DEPS` pins third_party and gn | — |
+| skia-safe / skia-bindings | `0.158.0` | `Cargo.lock` | `{tag}` |
+| skia-bindings hash | `92f4495fa0fd94959e3b` | the crate's `.cargo_vcs_info.json` | head of `{key}` |
+| Skia | `m158.4` (rust-skia's fork) | the crate's `[package.metadata] skia`; its `DEPS` pins third_party and gn | — |
 
 The archive is `/opt/pf-nx/skia/{tag}/skia-binaries-{key}.tar.gz`, `{key}` being the hash, the
 target, then the sorted features: `aarch64-nintendo-horizon-jpegd-jpege-pdf-textlayout` for CPU
 raster, `aarch64-nintendo-horizon-ganesh-jpegd-jpege-pdf-textlayout-vulkan` for `skia-vulkan`.
-The volume holds an arm64 host's build: raster 19 969 272 bytes, sha256 `7c37cd2403ba196b…`;
-vulkan 22 748 757 bytes, sha256 `6a670e066df15b39…`. The tar carries mtimes, so a rebuild's differ.
+The volume holds an arm64 host's build of the Vulkan one: 21 006 102 bytes, sha256
+`4b7f36e4deff1518…`. The tar carries mtimes, so a rebuild's differ.
 
 ## NVK
 

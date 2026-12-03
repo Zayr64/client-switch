@@ -15,7 +15,7 @@ zlib's portable C path.
    if (skia_enable_optimize_size) {
      defines += [ "SK_ENABLE_OPTIMIZE_SIZE" ]
    }
-@@ -2202,7 +2205,7 @@
+@@ -2227,7 +2230,7 @@
      ]
    }
  

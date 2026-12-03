@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use pf_client_core::console::{OverlayAction, SessionPhase};
 use pf_client_core::menu_nav::{MenuEvent, PadInfo};
-use pf_console_ui::{Console, ConsoleEntry, ConsoleHandles, ConsoleOptions, InputSource, Platform, Viewport};
+use pf_console_ui::{Console, ConsoleEntry, ConsoleHandles, ConsoleOptions, Device, InputSource, Platform, Viewport};
 use punktfunk_core::config::{GamepadPref, Mode};
 
 use super::connect::{self, ConnectOutcome, Launch, Started};
@@ -41,34 +41,37 @@ pub(super) fn run(app: &mut App, notice: Option<String>) -> Result<UiOutcome> {
     let mut service = Service::new(handles.clone(), store.clone(), app.identity.clone());
     let caps = crate::core::caps::video_caps();
     let opts = ConsoleOptions {
-        device_name: "Nintendo Switch".into(),
-        device_code: pf_client_core::trust::device_code(&app.identity),
-        // The player reads the version; the pins stay in the log and the bundle.
-        version: Some(crate::core::VERSION.into()),
-        system_keyboard: false,
-        tv: true,
-        fallback_ui: false,
-        pyrowave_ok: caps.pyrowave,
-        av1_ok: false,
-        // The console reports no headroom figure for its display.
-        hdr_no_headroom: false,
+        device: Device {
+            platform: Platform::Switch,
+            name: "Nintendo Switch".into(),
+            code: pf_client_core::trust::device_code(&app.identity),
+            // The player reads the version; the pins stay in the log and the bundle.
+            version: crate::core::VERSION.into(),
+            system_keyboard: false,
+            tv: true,
+            spatial: false,
+            fallback_ui: false,
+            pyrowave_ok: caps.pyrowave,
+            av1_ok: false,
+            // The console reports no headroom figure for its display.
+            hdr_no_headroom: false,
+            screen: None,
+            // Hide for me is a profile's own list, and the profile picker is off here.
+            hides: false,
+            ..Device::default()
+        },
         store: Some(store.clone()),
-        platform: Platform::Switch,
         gpu_cache_bytes: pf_console_ui::DEFAULT_GPU_CACHE_BYTES,
-        screen: None,
         profiles: false,
         // No profile picker, so a locked profile is dialled as it stands.
         prompts_unlock: false,
-        // Hide for me is a profile's own list, and the profile picker is off here.
-        hides: false,
-        spatial: false,
         languages: app.device.languages.clone(),
     };
     let scripted = app.test_run.as_ref().and_then(|run| {
         let host = run.host.as_deref()?;
         if let (None, Some(pin)) = (service.row_for(host, run.port), &run.pin) {
             let port = run.port.unwrap_or(pf_client_core::deeplink::DEFAULT_PORT);
-            if let Err(e) = service.pair_now(host, port, pin, &opts.device_name) {
+            if let Err(e) = service.pair_now(host, port, pin, &opts.device.name) {
                 tracing::warn!("test run: pairing with {host}:{port} failed: {e}");
             }
         }
@@ -161,7 +164,6 @@ pub(super) fn run(app: &mut App, notice: Option<String>) -> Result<UiOutcome> {
                     title,
                     preset,
                     profile,
-                    request_access: _,
                 } => {
                     if SUSPENDED.load(std::sync::atomic::Ordering::Relaxed) {
                         continue;
@@ -194,7 +196,7 @@ pub(super) fn run(app: &mut App, notice: Option<String>) -> Result<UiOutcome> {
                 OverlayAction::CancelConnect => {
                     if connect.take().is_some() {
                         tracing::info!("console: connect cancelled");
-                        console.session_phase(SessionPhase::Ended(None));
+                        console.session_phase(SessionPhase::Ended(pf_client_core::connect::ConnectOutcome::Cancelled));
                     }
                 }
                 OverlayAction::Quit => {
@@ -205,7 +207,8 @@ pub(super) fn run(app: &mut App, notice: Option<String>) -> Result<UiOutcome> {
                 OverlayAction::ShowStream
                 | OverlayAction::CopyText(_)
                 | OverlayAction::PinShortcut { .. }
-                | OverlayAction::SaveLauncherFile { .. } => {}
+                | OverlayAction::SaveLauncherFile { .. }
+                | OverlayAction::SaveLauncherFiles { .. } => {}
             }
         }
 

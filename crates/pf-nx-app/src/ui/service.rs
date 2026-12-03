@@ -127,6 +127,9 @@ pub(crate) struct Service {
     /// Covers as they arrive, encoded — see [`spawn_art`].
     art: Option<ArtReceiver>,
     pair: Option<Receiver<PairOutcome>>,
+    /// The last `RequestAccess` and the flag a `CancelPair` under its key sets, until its
+    /// answer drains.
+    pair_cancel: Option<(RequestKey, Arc<AtomicBool>)>,
     /// Set for the wake worker to see; taking it is how a cancel or a second wake stops it.
     wake_cancel: Option<Arc<AtomicBool>>,
     /// The console's input test is on: the menu loop feeds it the pads instead of moving the menu.
@@ -159,6 +162,7 @@ impl Service {
             games: None,
             art: None,
             pair: None,
+            pair_cancel: None,
             wake_cancel: None,
             pad_test: false,
         }
@@ -334,6 +338,8 @@ impl Service {
                 .or(h.mgmt_port)
                 .unwrap_or(DEFAULT_MGMT_PORT),
             can_wake: !online && !h.mac.is_empty(),
+            // OK on a sleeping host wakes it only while Auto-wake is on.
+            auto_wake_off: !self.store.with(|s| s.settings.auto_wake),
             // This client has no per-host clipboard flag; see `ConsoleCmd::SetClipboard`.
             clipboard_sync: false,
             // The shell offers no Keep address row on this platform.
@@ -382,8 +388,9 @@ impl Service {
                 NativeClient::pair(addr, port, (&id.0, &id.1), &pin, &device_name, budget::HOST_WAIT)
                     .map_err(|e| crate::core::errors::pair_message(&e))
             }),
-            // The host parks this console until its operator approves it, held to the advertised
-            // fingerprint. The console offers a request only for a row with one. Never streams.
+            // The host parks this console until its operator approves it or a `CancelPair` under
+            // `req` withdraws it, held to the advertised fingerprint. The console offers a
+            // request only for a row with one. Never streams.
             ConsoleCmd::RequestAccess {
                 addr,
                 port,
@@ -392,6 +399,8 @@ impl Service {
                 req,
             } => {
                 let pin = shared::parse_fp(&fp_hex).ok_or(punktfunk_core::PunktfunkError::InvalidArg("fingerprint"));
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.pair_cancel = Some((req.clone(), cancel.clone()));
                 self.start_pair(addr, port, req, move |addr, port, id| {
                     pin.and_then(|pin| {
                         NativeClient::request_access(
@@ -401,11 +410,18 @@ impl Service {
                             pin,
                             &device_name,
                             budget::HOST_WAIT,
-                            None,
+                            Some(cancel),
                         )
                     })
                     .map_err(|e| crate::core::errors::access_message(&e))
                 });
+            }
+            // The Pair screen closed as it sent this, so the failure the withdrawal ends in
+            // lands on no screen. `drain_pair` saves no approval that still comes.
+            ConsoleCmd::CancelPair { req } => {
+                if let Some((_, cancel)) = self.pair_cancel.as_ref().filter(|(r, _)| *r == req) {
+                    cancel.store(true, Ordering::SeqCst);
+                }
             }
             ConsoleCmd::SendLogs {
                 addr,
@@ -709,10 +725,22 @@ impl Service {
             .ok();
     }
 
+    /// Reports the pairing's answer and saves the host it paired with, unless a `CancelPair`
+    /// withdrew the request.
     fn drain_pair(&mut self) {
         let Some(rx) = &self.pair else { return };
-        let Ok(outcome) = rx.try_recv() else { return };
+        let Ok(mut outcome) = rx.try_recv() else { return };
         self.pair = None;
+        // A withdrawn request fails even when the host's approval came first.
+        if self
+            .pair_cancel
+            .take()
+            .is_some_and(|(r, c)| r == outcome.req && c.load(Ordering::SeqCst))
+        {
+            outcome.result = Err(crate::core::errors::access_message(
+                &punktfunk_core::PunktfunkError::Timeout,
+            ));
+        }
         let req = outcome.req.clone();
         let fingerprint = match &outcome.result {
             Ok(fp) => *fp,
@@ -1365,6 +1393,7 @@ fn discovered_row(d: &DiscoveredHost) -> HostRow {
         online: true,
         mgmt_port: d.mgmt_port.unwrap_or(DEFAULT_MGMT_PORT),
         can_wake: false,
+        auto_wake_off: false,
         clipboard_sync: false,
         keep_addr: false,
         last_used: None,
