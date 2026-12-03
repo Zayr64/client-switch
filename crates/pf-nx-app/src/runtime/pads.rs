@@ -489,7 +489,7 @@ pub fn pad_test_state(batch: &[PadSample], hide: u32) -> PadTestState {
         .zip(axes)
         .map(|(name, v)| ((*name).to_string(), v))
         .collect();
-    PadTestState { held, axes }
+    PadTestState { held, axes, pref: None }
 }
 
 /// The console's pads: menu events, or while its input test runs, readings for that instead.

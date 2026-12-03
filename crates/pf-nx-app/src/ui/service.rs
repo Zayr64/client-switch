@@ -334,6 +334,7 @@ impl Service {
                 .or(h.mgmt_port)
                 .unwrap_or(DEFAULT_MGMT_PORT),
             can_wake: !online && !h.mac.is_empty(),
+            auto_wake_off: false,
             // This client has no per-host clipboard flag; see `ConsoleCmd::SetClipboard`.
             clipboard_sync: false,
             // The shell offers no Keep address row on this platform.
@@ -484,7 +485,8 @@ impl Service {
             } => self.set_screen(addr, mgmt, fp_hex, Pick { screen, topology }, label),
             // Nothing to do: no status client (Resume badges stay off), no clipboard, no kept
             // address, no prompt here, no local host, no title is endable or installable
-            // (`to_model`), and the profile picker is off (`ConsoleOptions::profiles`).
+            // (`to_model`), and the profile picker is off (`ConsoleOptions::profiles`). A request
+            // for access runs on until the host answers.
             ConsoleCmd::RefreshRunning { .. }
             | ConsoleCmd::SetClipboard { .. }
             | ConsoleCmd::SetKeepAddress { .. }
@@ -497,7 +499,8 @@ impl Service {
             | ConsoleCmd::WakeProfile { .. }
             | ConsoleCmd::SetProfile { .. }
             | ConsoleCmd::SetHidden { .. }
-            | ConsoleCmd::FetchHidden { .. } => {}
+            | ConsoleCmd::FetchHidden { .. }
+            | ConsoleCmd::CancelPair { .. } => {}
         }
     }
 
@@ -1365,6 +1368,7 @@ fn discovered_row(d: &DiscoveredHost) -> HostRow {
         online: true,
         mgmt_port: d.mgmt_port.unwrap_or(DEFAULT_MGMT_PORT),
         can_wake: false,
+        auto_wake_off: false,
         clipboard_sync: false,
         keep_addr: false,
         last_used: None,
