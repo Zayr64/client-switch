@@ -1,7 +1,7 @@
 # pyrowave-sys leg
 
 - **Upstream:** `crates/codec/pyrowave-sys` of the monorepo at `PUNKTFUNK_REV`
-  (`096d21d6578fd642aa17bbef821f0e43b9f6b3bf`, tag `v0.48.0`), version 0.48.0. The vendored
+  (`a27b4da7376c4393466bdedfe8b744c46c2834db`), version 0.48.0. The vendored
   PyroWave, Granite, volk and Vulkan-Headers pins are in `vendor/pyrowave/PUNKTFUNK-VENDOR.txt`.
 - **Origin:** punktfunk. The monorepo builds this crate for Linux, Windows, Android and the
   PS5 (`8880bcd5e`); on Horizon its build script writes empty bindings, and `pf-client-video`'s
