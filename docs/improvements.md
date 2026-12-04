@@ -46,6 +46,10 @@ None of these need the monorepo. Each needs a console test or the maintainer's y
 
 ### Performance mode: raise the CPU clock
 
+**Decided 2026-11-26: not built.** The title sets no clock (PR 15, closed). A console that wants
+its clocks raised has sys-clk or Horizon OC, with a profile for this title. The title warns in
+the log when the CPU runs below stock. What follows is the measurement behind the question.
+
 **Why.** At stock clocks the CPU, not the GPU, is the limit. A handheld sweep with sys-clk
 (NOTES, 2026-11-02): CPU 1785 MHz took the round trip from 19 ms to 7 ms and end to end from
 about 49 ms to 43 ms, and the menu's long frames went away. GPU and memory alone changed little.
@@ -154,10 +158,9 @@ the first frame and adds a stream period for each further one (`session/timeline
 console, one frame presented 59 to 60 pictures a second at 15 to 23 ms decode to present; two
 frames presented the same at 31 to 40 ms (NOTES, 2026-10-31).
 
-**The proposal.** Automatic picks one frame on the Switch, either through a per-platform default
-in the shared crate (section 1 would carry it) or an override here. **Needs the maintainer's
-yes**: it changes what a player sees by default. **Open:** one tester's Wi-Fi so far; a busier
-network may want the second frame back.
+**Built** as an override here (`NxSettings::nx_present_priority`), waiting for its console round:
+see [Latency and load round](#latency-and-load-round-what-changed-and-how-to-test). A buffer the
+player picks stands. **Open:** two networks so far; a busier one may want the second frame back.
 
 ### Other later work
 
@@ -206,10 +209,12 @@ None of this has run on the console yet.
   with one queued, a frame a tab change draws past the refresh repeated one. The dev box's offscreen target is
   unchanged.
 - **The late take.** While streaming, the presenter sleeps after the vblank until the GPU's
-  slowest of its last 32 frames plus 3 ms remain, at most 10 ms into the refresh, then takes
-  the picture. `latch` is the vblank after the one waited for, so `slot[10s]` counts the sleep
-  as time saved, not as lateness. No sleep until 32 GPU readings exist after a stream starts or
-  the swapchain changes.
+  slowest of its last 32 frames plus a margin remain, then takes the picture. The margin is
+  3 ms, or what the stream finds: see [Latency and load
+  round](#latency-and-load-round-what-changed-and-how-to-test). `latch` is the vblank after the one waited for, so `slot[10s]` counts the sleep
+  as time saved, not as lateness. No sleep until 32 GPU readings exist after a stream starts,
+  the swapchain changes, or the frames compose something else: another kind or size of
+  picture, the UI layer on or off.
 - **Luma read once at one to one.** A picture the size of the output reads one luma texel a
   pixel in the tiled pass, five fetches instead of eight; chroma keeps its filter. Both paths
   work out the block-linear offset as a row part plus a column part, two of each per 2x2
@@ -230,7 +235,8 @@ the vblank; quick acquires after a stall 0:… 4+:…`.
   anyway. `picture taken` says how far into the refresh the take lands.
 
 **Markers** in `/switch/punktfunk/`: `fila-antiga` paces by the acquire, as v1.0.0 did;
-`sem-espera` paces on the vblank without the late sleep. The first `presenter: paced …` line
+`sem-espera` paces on the vblank without the late sleep; `espera-fixa` keeps the late take's
+margin at 3 ms and the take at most 10 ms into the refresh. The first `presenter: paced …` line
 in the log names the mode, and when vi gave no vsync event says so with vi's result.
 
 **The test.** Handheld at stock clocks, the same game, Smooth 1: one round each with
@@ -246,6 +252,135 @@ the compositor takes its frame for the next vblank. If it takes it soon after th
 present waits a refresh more and the late take loses one. No stat shows that, as decode to
 present and end to end stop at the present: only the tester's feel tells `sem-espera` from no
 marker there.
+
+### Latency and load round: what changed and how to test
+
+It ran on the console on 2026-11-29 (PR 38; NOTES has what the round showed). Two facts shape
+it. A picture that lands after the take waits a whole refresh, so the take should sit as late as
+the console allows. And the load is the system's socket service on core 3, at about 330
+microseconds a datagram, so what counts is how many datagrams cross it.
+
+- **The late take finds its margin.** The take sits where the GPU's slowest recent frame plus a
+  margin remain before the vblank. The margin was 3 ms, with the take at most 10 ms into the
+  refresh. The round ran about 58,000 frames with 3.0 to 3.3 ms left, at 307 and 460 MHz, and
+  none was found queued (NOTES, 2026-11-29), so 3 ms is where the margin starts. It shrinks
+  0.25 ms after 600 presents in a row with no frame found queued, down to 1 ms. A frame found
+  queued after such a take is a miss: the margin widens past the one that missed, never over
+  3 ms, and does not shrink to it again in the stream. It starts over with the stream and the
+  swapchain. A queued frame after a stalled present, a drained wait or stopped drains is no
+  miss. **Where it helps:** at every clock, by up to 2 ms: each step puts the take 0.25 ms
+  later. **What it costs:** unless the 1 ms floor holds, the search ends in a miss, which
+  shows one picture a refresh late and holds the next frame for two vblanks. What the console
+  finds decides the margin a release carries. A GPU clock changed mid-stream brings misses
+  the margin is charged for: set the clocks before the launch.
+- **The take does not move for the arrivals.** The host's frame clock and the panel's drift
+  apart, so the arrivals walk through the refresh. While their band sits on the take, some
+  pictures show a refresh late and others never. The round's build moved the take before the
+  band then. Every frame latches at the vblank after its take, so the move showed no picture
+  sooner and sent each one the take would have caught a refresh later: at 1785 MHz, 16.7 ms
+  more to the glass for 4 pictures in 600 no longer replaced (NOTES, 2026-11-29). The take
+  stays as late as the margin allows. `present[10s]` still reports the band, by PR 15's estimate
+  (`pf-nx-vk/src/arrivals.rs`).
+- **End to end runs to the vblank.** The figure and the display stage ended at the present
+  call, so a take early in the refresh read as less delay than the glass showed. Both now end
+  at the vblank the frame latches at, and `display` splits into `pace`, decoded to present, and
+  `latch`, present to vblank. A figure from before the change is short by the refresh less the
+  take: 6.7 ms at a 10 ms take, 16 ms at 0.7 ms.
+- **Automatic smoothness is one frame.**
+- **The uplink is counted.** `stats:` adds `uplink a second: pad N, motion N of M new samples,
+  touch N, other N`: what the input thread hands core. Core's own sends are not in it; the
+  `socket calls` line beside it shows the rest.
+- **Motion goes out on a new sensor sample.** The router already held a moving pad to every
+  other tick, so this saves datagrams only if the sensor runs between 125 and 250 Hz. `M new
+  samples` shows its rate.
+- **A ceiling for the bitrate A/B.** A file `teto-mbps` in `/switch/punktfunk/` holding a whole
+  number from 5 to 40 sets Automatic's ceiling for that run. Without it the ceiling stays 20.
+  Past 20 is for a CPU above stock: at 16 Mb/s the receive call was busy 73% of the time at
+  1020 MHz, 380 microseconds a datagram, and 45% at 1785 MHz, 235 microseconds (NOTES,
+  2026-11-29), which puts the same load near 32 Mb/s.
+- **A GPU level for the A/B.** A file `nivel-gpu` holding `384` or `460` asks the system for
+  that handheld configuration, with the CPU and the memory where the default has them (1020 and
+  1331 MHz). Unasked, a title runs the GPU at 307 MHz. This is the request a retail game makes
+  of the system, not a clock write, and the system may refuse it: the log says which. Without
+  the file nothing is asked, and docked is untouched.
+- **A warning when the CPU runs below stock:** `cpu clock below stock cpu_mhz=…`, at stream
+  start and each time it drops mid-stream. The clock is only read.
+- **Audio conceals a quiet wire.** The audio pump wakes every 5 ms and conceals on core's
+  thresholds while no packet comes, so a Wi-Fi stall no longer drains the ring into underruns
+  and leaves it deeper. `audio[10s]` adds `N concealed`.
+
+**The test.** Handheld, the same game, 15 minutes each.
+
+| Run | Read | Pass |
+| --- | --- | --- |
+| Lowest latency, no marker, clocks set before the launch, ten minutes | `present[10s]`: `margin … ms, N shorter, N missed, N queued after a stall, GPU room …`, `picture taken`, then `arrivals at … ms in a … ms band`; `unseen (replaced)` and end to end in `stats:` | the margin settles with a few misses at most and none after; end to end lower than with `espera-fixa` |
+| The same with `espera-fixa` | the same lines, `margin fixed at 3.00 ms, take at most 10.00 ms` | the baseline |
+| Smoothness, Automatic | `video presentation priority=Smooth { buffer: 1 }`; `decode to present` per window | 59 or 60 presented; decode to present 14 to 22 ms by the clocks |
+| `teto-mbps` at 20, 15, 12, 10 | `automatic bitrate ceiling max_mbps=… from_marker=true`; round trip, end to end, skipped pictures, core 3 in Status Monitor, and the eye | the lowest rate whose picture is still good |
+| `teto-mbps` at 25, 30, 35 with the CPU at 1785 MHz, set before the launch | the same lines, and `socket calls`: `… us a datagram, N% of the window in recvmmsg` | the highest rate whose round trip stays where it is at 20 |
+| `nivel-gpu` at 384, then 460, no overclock tool | `handheld gpu level set gpu_mhz=… configuration=… before=…` or `… refused`; the GPU in `lifecycle:` and `stats:`; `compose on the gpu`, `GPU room`, `picture taken`, end to end; the battery's drain if at hand | the GPU reads the level asked; composition shorter and the take later than without the file |
+| Any stream, the pad moving | `uplink a second: …` beside `socket calls` | M is the sensor's rate; N at or below M |
+| Any stream on Wi-Fi | `audio[10s]`: underruns, `concealed`, target, depth, a/v | far fewer underruns than 38 to 47 a session; the target near 10 ms; a/v back to its value after a stall |
+
+A round at stock clocks matters most: every number in issue 30 at 1785 MHz hides what fewer
+datagrams buy.
+
+### What a datagram costs: the instruments
+
+**Known** (NOTES, 2026-11-29 to 2026-12-03). A received datagram costs the system 284
+microseconds at 1020 MHz and about 165 at 1785 MHz. The socket service's read is 70 of it, the
+same over loopback; the rest is the system's path from the network to the socket, whatever the
+link: 266 microseconds wired through the dock against 294 on Wi-Fi. Over loopback it is a cost
+for each datagram, not each byte: 62 microseconds for 64 bytes, 105 for 8,000. One call for 32
+saves nothing. A megabyte through a stream socket costs 8 ms where datagrams cost 100.
+
+The title is not the cost. Its threads use 17% of one core, and the graphics driver with every
+other service takes 10% of the window.
+
+The network stage is the datagrams a frame times the datagram's cost: 32 datagrams and 9 to 10
+ms at 16 Mb/s. Fewer datagrams a frame is the one lever on it, and a faster CPU clock on the
+cost.
+
+The socket service serves one request at a time, so a send waits for the receive call in
+flight: 1.1 to 2.8 ms a send, 0.71 of the call's time. A batch of 4 instead of 32 halved that
+wait and cost more than it saved: 362 microseconds a datagram against 294, and a bring-up ramp
+that proved 24 to 35 Mb/s against 53. The batch stays at 32.
+
+**Not known:** whether the system's path costs one datagram's worth for a datagram the network
+carries in several IP fragments, or one for each fragment. Over loopback no datagram is
+fragmented.
+
+**The instruments**, all log only:
+
+- **`probe 7 socket-cost`**, in the probe NRO, no stream and no network: over loopback, a read
+  and a poll of an empty socket, datagrams of 64, 1454 and 8000 bytes read one a call, 32 of
+  1454 in one `recvmmsg`, and a megabyte over TCP in 64 KiB and in 1454-byte reads.
+- **`system calls`**, every ten seconds in a stream: every request the title sent a system
+  service, as calls a second and the share of the window its threads spent in them, split
+  into the socket calls, the graphics driver service by device (GPU, NVDEC, VIC, the events
+  both wait on, memory maps) and the rest. The shares pass 100% when threads wait at once.
+- **`threads`**, beside it: the CPU time of the main thread and each hot thread, as shares of
+  a core.
+
+**How to read them.**
+
+| Reading | Means |
+| --- | --- |
+| A loopback datagram near 390 microseconds | the socket service itself; the network is not the cost |
+| The same at 64, 1454 and 8000 bytes | a cost for each datagram, not each byte: fewer, larger datagrams or a stream socket carry more |
+| Rising with the size | a cost for each byte, which only fewer bytes lower |
+| A loopback datagram far under 390 | the Wi-Fi path, or the wait for core 3; `system calls` says how much the GPU, NVDEC and the rest ask of that core |
+| `empty` near the datagram's cost | the request itself is dear, whatever it carries |
+| A thread near 100% in `threads` | the title's own code is a limit, apart from the system's |
+
+**Still open: the slow way back after a hitch** (issue 30, item 4). Read from the code, not
+built. A standing `2+` in `slot[10s]` means pictures held for a due time not yet reached. The due
+times come from core's cadence loop, which after a jump in the host's stamps takes seconds to
+settle, with its cushion at one period. Capping a due time at the arrival plus the buffer fixes
+it in a simulation and drops more pictures on a very jittery link. **The log that decides:** a
+file `launch.json` holding `{"telemetry_level":"debug"}`, Smoothness 1, play until a hitch, then
+the `pacing[2.0s]` lines around it. `cushion=16.7ms` with `stamp_slack` over 17 ms through the
+slow windows confirms the cause; a small `stamp_slack` while `2+` is high refutes it.
 
 ## 3. Already done in this client
 

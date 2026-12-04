@@ -263,6 +263,8 @@ pub struct Motion {
     pub gyro: [f32; 3],
     /// In g; a pad lying still reads +1 on y.
     pub accel: [f32; 3],
+    /// The sensor's sampling number: a counter that moves with each new sample, not a clock.
+    pub sampling_number: u64,
 }
 
 pub use crate::core::model::HandheldGyro;
@@ -347,6 +349,18 @@ pub trait Lifecycle {
         None
     }
 
+    /// Every request the title sent a system service since it started, for the logs. `None`
+    /// where nothing counts them: a dev box.
+    fn system_calls(&self) -> Option<SystemCalls> {
+        None
+    }
+
+    /// The CPU time each of the title's named threads has used since it started, in
+    /// nanoseconds, for the logs. Empty where it cannot be read.
+    fn thread_cpu(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+
     /// Shows the system's keyboard over the title and blocks until the player closes it: the
     /// text they confirmed, or `None` when they cancelled or there is no such keyboard.
     fn keyboard(&mut self) -> Option<String> {
@@ -404,6 +418,90 @@ impl SocketCalls {
             rate(send_tos),
         )
     }
+}
+
+/// Every request the title's threads sent a system service since it started, with the time
+/// they spent in them. `nv` is the graphics driver service's share by device: the GPU, NVDEC,
+/// the VIC, the events both wait on, memory maps and anything else, calls then nanoseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SystemCalls {
+    pub calls: u64,
+    pub ns: u64,
+    pub nv: [(u64, u64); 6],
+    /// Devices the title has opened at the graphics driver service, ever.
+    pub nv_opens: u64,
+    pub poll_ns: u64,
+    pub send_to_ns: u64,
+}
+
+impl SystemCalls {
+    /// One summary of the requests since `before`, `secs` ago: each kind as calls a second and
+    /// the share of the window its callers spent in it, which passes 100% when threads wait at
+    /// once. A poll and an event wait block by design. Any other time is the service's work or
+    /// a wait for the one core the system serves every request on.
+    pub fn window(&self, before: &Self, sockets: &SocketCalls, sockets_before: &SocketCalls, secs: f64) -> String {
+        let secs = secs.max(0.001);
+        let rate = |n: u64| n as f64 / secs;
+        let share = |ns: u64| ns as f64 / (secs * 1e7);
+        let kind = |calls: u64, ns: u64| format!("{:.0} ({:.1}%)", rate(calls), share(ns));
+        let reads = sockets.batch_reads - sockets_before.batch_reads;
+        let read_ns = sockets.batch_read_ns - sockets_before.batch_read_ns;
+        let send_tos = sockets.send_tos - sockets_before.send_tos;
+        let send_to_ns = self.send_to_ns - before.send_to_ns;
+        let polls = sockets.polls - sockets_before.polls;
+        let poll_ns = self.poll_ns - before.poll_ns;
+        let untimed = (sockets.recvs - sockets_before.recvs)
+            + (sockets.recv_froms - sockets_before.recv_froms)
+            + (sockets.sends - sockets_before.sends);
+        let nv: Vec<(u64, u64)> = self
+            .nv
+            .iter()
+            .zip(&before.nv)
+            .map(|(now, then)| (now.0 - then.0, now.1 - then.1))
+            .collect();
+        let calls = self.calls - before.calls;
+        let ns = self.ns - before.ns;
+        let named_calls = reads + send_tos + polls + untimed + nv.iter().map(|d| d.0).sum::<u64>();
+        let named_ns = read_ns + send_to_ns + poll_ns + nv.iter().map(|d| d.1).sum::<u64>();
+        format!(
+            "system calls {secs:.1}s: {:.0}/s, {:.0}% of the window | sockets: recvmmsg {}, sendto {}, poll {} waiting | \
+             graphics: gpu {}, nvdec {}, vic {}, events {} waiting, maps {}, other {}, {} devices opened | the rest {}",
+            rate(calls),
+            share(ns),
+            kind(reads, read_ns),
+            kind(send_tos, send_to_ns),
+            kind(polls, poll_ns),
+            kind(nv[0].0, nv[0].1),
+            kind(nv[1].0, nv[1].1),
+            kind(nv[2].0, nv[2].1),
+            kind(nv[3].0, nv[3].1),
+            kind(nv[4].0, nv[4].1),
+            kind(nv[5].0, nv[5].1),
+            self.nv_opens,
+            kind(calls.saturating_sub(named_calls), ns.saturating_sub(named_ns)),
+        )
+    }
+}
+
+/// One summary of the CPU time the named threads used since `before`, `secs` ago, as shares of
+/// one core, busiest first. Threads of one name add up.
+pub fn thread_window(now: &[(String, u64)], before: &[(String, u64)], secs: f64) -> String {
+    let total = |times: &[(String, u64)], name: &str| -> u64 {
+        times.iter().filter(|(n, _)| n == name).map(|(_, ns)| ns).sum()
+    };
+    let mut names: Vec<&str> = now.iter().map(|(n, _)| n.as_str()).collect();
+    names.sort_unstable();
+    names.dedup();
+    let mut shares: Vec<(&str, f64)> = names
+        .into_iter()
+        .map(|name| {
+            let used = total(now, name).saturating_sub(total(before, name));
+            (name, used as f64 / (secs.max(0.001) * 1e7))
+        })
+        .collect();
+    shares.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let list: Vec<String> = shares.iter().map(|(name, pct)| format!("{name} {pct:.0}%")).collect();
+    format!("threads {secs:.1}s: {} of a core", list.join(", "))
 }
 
 /// The CPU, GPU and memory clocks, in Hz.

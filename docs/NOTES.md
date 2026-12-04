@@ -208,3 +208,94 @@ record their clocks; the numbers below are under that profile unless an item say
   (title at `be98e16`, 2026-10-31).
 - With the accelerometer's sign flipped, a pad lying still reads [0, 1, 0] g on the wire, as
   SDL's frame has it (title at `8a18316`, 2026-10-31).
+- The latency round, handheld on Wi-Fi, six sessions of six minutes with the clocks set
+  through sys-clk (title at `95a8cd3`, 2026-11-29; the logs are on PR 38). End to end below
+  ends at the present call, as that build measured it.
+  - The GPU's room for the late take was 8.45 ms at 307 MHz (composition 5.2 ms), 10.1 ms at
+    460.8 MHz (3.54 ms) and 11.4 ms at 768 MHz (2.21 ms). At 768 MHz the limit walked from 10
+    to 11.25 ms; at the lower two the room holds the take under the limit. About 58,000 frames
+    had 3.0 to 3.3 ms left after the GPU's work, at 307 and 460.8 MHz, and no stream's frame
+    was found queued at the next present past the first seconds of a session.
+  - `nivel-gpu` 460 was granted: configuration `0x92220008` from `0x00020003`, and the GPU read
+    460.8 MHz.
+  - Moving the take before the arrivals cost a refresh. At CPU 1785 MHz the band was 5 ms wide
+    and wholly before a 10 ms take when the take moved to 0.7 ms: the loop's wait for the next
+    vblank went from 5.5 to 14.8 ms, end to end rose 7.7 ms to the present and a whole refresh
+    to the vblank, and unseen pictures fell from about 5 to 1 in 600. At CPU 1020 and GPU 768 MHz the
+    steered session against `espera-fixa`: 23 against 54 unseen in 600, 56 against 54
+    presented a second, end to end 28.1 against 26.0 ms p50 to the present, about 39 against
+    33 ms to the vblank.
+  - At CPU 1020 MHz the arrivals' band was 6 to 7 ms wide and the round trip 7 to 8 ms below
+    12 Mb/s delivered, and 11 to 12 ms wide with a round trip of 15 to 17 ms from 12 Mb/s up.
+    At 1785 MHz both stayed near 5 to 6 ms at every rate. Unsteered, the band walked through
+    the refresh at about 2 ms a minute. Automatic delivered 17.0 Mb/s at most under its 20
+    Mb/s ceiling. At about 16 Mb/s, some 1,930 datagrams a second, the receive call was busy
+    73% of the time at 1020 MHz, 380 microseconds a datagram, and 45% at 1785 MHz, 235
+    microseconds. At 1020 MHz that cost held at every rate, 390 to 510 microseconds a
+    datagram from 300 to 2,000 datagrams a second, whatever the host's pacing, and a call's
+    time was a straight line through zero in the datagrams it returned (164 windows). Before
+    a stream, the connect's speed test drained 166 datagrams in 38 to 48 ms, 230 to 290
+    microseconds each.
+  - Smoothness at one frame presented 59 to 60 a second. Decode to present ran 21.6 ms p50 at
+    stock clocks, 13.7 ms at CPU 1785 MHz and 15.9 ms at GPU 460.8 MHz.
+  - Audio: no silent underrun, and 0 to 16 audible ones a session against 38 to 47 before,
+    with 3,000 to 6,800 frames concealed. After one CPU clock change a/v sat at +56 to +78 ms
+    for 90 seconds and came back at about 0.4 ms a second.
+  - The uplink: the sensor ran at 200 Hz and motion left at 88 datagrams a second in the
+    median, 113 at most; the pad at 46, 100 at most.
+  - Opening the sys-clk overlay mid-stream stalled the stream for 2 to 6 s each time (round
+    trip up to 760 ms), and Automatic restarted at 5 to 10 Mb/s.
+- The second latency round, handheld on Wi-Fi at GPU 307 MHz with the clocks set before the
+  launch: three streams at CPU 1020 MHz, one at 1785 MHz with `teto-mbps` 40, and the probe at
+  stock clocks (title at `0477ac2`, 2026-12-01; the logs are on PR 38).
+  - The margin went from 3.00 to 1.00 ms in 80 to 90 s in three sessions and the take from 8.5
+    to 10.5 ms, with no miss and no frame found queued over about 60,000 frames at 1.00 ms.
+    The display stage's median stayed where `espera-fixa` has it, 14.7 against 14.4 ms: the
+    wait for the vblank fell from 7.3 to 5.3 ms and the wait for the take rose by as much. A
+    later take gains a refresh only for a picture that arrives in the 2 ms it adds.
+  - Probe check 7, over loopback: a read of an empty socket 24 microseconds and a poll 36; a
+    datagram of 64, 1454 and 8000 bytes sent in 82, 69 and 94 and read in 62, 70 and 105; 32
+    datagrams of 1454 bytes in one `recvmmsg` 2,207 a call, 69 a datagram; a mebibyte of TCP
+    in 8.2 ms through 29 reads, or 24.5 ms through 722 reads of 1454 bytes, 34 a read.
+  - In a stream at 1020 MHz a receive call took 154 microseconds and 284 more a datagram (114
+    windows, 4 to 14 datagrams a call), and about 165 a datagram at 1785 MHz. The network
+    stage is that cost times the datagrams a frame: 9.1 ms against 10.0 ms measured at 16 Mb/s,
+    7.7 against 7.5 ms at 11 Mb/s.
+  - A `sendto` took 1.1 to 2.8 ms, 0.71 of the receive call's time at every rate, on a line
+    through zero. The uplink was 202 sends a second: motion 103, the pad 40, core's own 71.
+  - The title's threads used 17% of one core between them: main 7%, a tokio worker 6%, the
+    video pump 2%, the demux and the audio writer 1% each. The graphics driver service took
+    598 requests a second at 77 microseconds, 4.6% of the window, and every other service 729
+    at 78, 5.7%. The split by device read zero: the service's descriptors are not small
+    numbers.
+  - One start of ten ran slow. The bring-up ramp's first step delivered nothing, and core fell
+    back to its burst at the 320 Mb/s this title asked for: 27,356 datagrams in 800 ms, 1,447
+    of them arriving over 1,467 ms. Core set a wall at 7.9 Mb/s and lifted it an eighth at
+    each re-probe, eight minutes to 12.7 Mb/s.
+  - With `teto-mbps` 40 at CPU 1785 MHz Automatic ran at 29 to 34 Mb/s. End to end p50 was 26
+    ms under 22 Mb/s, 30 to 31 ms from 22 to 30 and 37 ms above it; the round trip went from
+    5.8 to 9.5 ms.
+  - Audio: no silent underrun and 13 audible ones over the four sessions.
+- The third latency round, at stock clocks (title at `12ddc89`, 2026-12-03; the logs are on PR
+  38): handheld on Wi-Fi with the receive batch at 32 and at 4, and docked with an Ethernet
+  adapter wired straight to the router, at 720p and then 1080p.
+  - A datagram cost 266 microseconds wired at 720p against 294 on Wi-Fi at the same 1,900 a
+    second, and a send waited 2.6 ms against 2.5.
+  - A batch of 4 took 3.6 datagrams a call against 11.5. A send waited 1.3 ms against 2.5, a
+    datagram cost 362 microseconds against 294, and the bring-up ramp proved 24 to 35 Mb/s
+    against 53, so Automatic ran at 14 Mb/s against 17. The unseen pictures followed the
+    arrivals' band, not the batch: 7 or 8 a window while the band sat 3 ms or more past the
+    take, 112 to 177 while it crossed it.
+  - Wired, 48 frames were lost in 9.3 minutes, 4.9 a minute at 720p and 5.7 at 1080p, with none
+    on Wi-Fi. Each lost 3 to 15 shards with 2 to recover them. The rate held while the host sent
+    each frame at line rate, before the link was measured, and after it paced them at 59 to 77
+    Mb/s. The losses came 0.3 to 45 seconds apart with no period. Each froze the picture for 0
+    to 46 ms.
+  - Docked, composition took 6.3 ms for a 720p picture scaled to the 1080p panel and 5.0 ms for
+    a 1080p picture at GPU 768 MHz. At 1080p Automatic delivered 16.7 Mb/s under its 20 Mb/s
+    ceiling, and the arrivals' band ran 11 to 15 ms wide, so it nearly always crossed the take:
+    60 unseen a window, end to end 34.8 ms p50 and 39.5 p95.
+  - With the title no longer asking for a 320 Mb/s burst, every session opened at 8.3 Mb/s and
+    climbed; the ramps proved 52 to 77 Mb/s.
+  - The graphics driver service took 120 GPU requests a second, 59 to NVDEC and 419 event
+    waits, 0.5%, 3.0% and 1.7% of the window.

@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use pf_nx_app::platform::fake::{FakeAudio, FakeDisplay, FakeLifecycle, FakePads, FakeStorage, FakeVideo};
-use pf_nx_app::platform::{AudioOut, Display, Pads, Platform, Refresh, SocketCalls, Storage};
+use pf_nx_app::platform::{
+    thread_window, AudioOut, Display, Pads, Platform, Refresh, SocketCalls, Storage, SystemCalls,
+};
 
 /// A display presents what the UI drew and reads it back at its own size.
 #[test]
@@ -114,5 +116,58 @@ fn a_socket_window_reads_as_rates() {
     assert!(
         line.ends_with("50 us a datagram, 0% of the window in recvmmsg"),
         "{line}"
+    );
+}
+
+/// A window names each kind of request as calls a second and its callers' share of the window;
+/// what no kind claims is the rest.
+#[test]
+fn a_system_call_window_splits_the_requests_by_kind() {
+    let sockets_before = SocketCalls::default();
+    let sockets = SocketCalls {
+        polls: 1_000,
+        batch_reads: 1_200,
+        batch_read_ns: 7_300_000_000,
+        send_tos: 1_300,
+        ..SocketCalls::default()
+    };
+    let before = SystemCalls::default();
+    let mut now = SystemCalls {
+        calls: 30_000,
+        ns: 9_600_000_000,
+        poll_ns: 500_000_000,
+        send_to_ns: 200_000_000,
+        ..SystemCalls::default()
+    };
+    now.nv[0] = (3_000, 900_000_000);
+    now.nv[1] = (2_400, 400_000_000);
+    now.nv_opens = 7;
+    let line = now.window(&before, &sockets, &sockets_before, 10.0);
+    assert!(
+        line.starts_with("system calls 10.0s: 3000/s, 96% of the window | sockets: recvmmsg 120 (73.0%), sendto 130 (2.0%), poll 100 (5.0%) waiting"),
+        "{line}"
+    );
+    assert!(
+        line.contains("graphics: gpu 300 (9.0%), nvdec 240 (4.0%), vic 0 (0.0%)"),
+        "{line}"
+    );
+    assert!(line.contains("other 0 (0.0%), 7 devices opened |"), "{line}");
+    assert!(line.ends_with("the rest 2110 (3.0%)"), "{line}");
+}
+
+/// Threads of one name add up, and the busiest comes first.
+#[test]
+fn a_thread_window_ranks_the_threads_by_cpu_time() {
+    let name = |n: &str, ns: u64| (n.to_string(), ns);
+    let before = [name("main", 1_000_000_000), name("worker", 0), name("worker", 0)];
+    let now = [
+        name("main", 2_000_000_000),
+        name("worker", 3_000_000_000),
+        name("worker", 1_000_000_000),
+        name("late", 500_000_000),
+    ];
+    assert_eq!(
+        thread_window(&now, &before, 10.0),
+        "threads 10.0s: worker 40%, main 10%, late 5% of a core"
     );
 }

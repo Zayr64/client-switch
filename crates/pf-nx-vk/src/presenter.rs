@@ -38,6 +38,25 @@ struct FrameRes {
     in_use: Option<Arc<Picture>>,
 }
 
+/// What a stream's frame composes, as far as it sets the GPU's time for the frame: the picture's
+/// planes and size, and whether the UI layer is drawn over it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Shape {
+    planes: std::mem::Discriminant<Planes>,
+    size: (u32, u32),
+    ui: bool,
+}
+
+impl Shape {
+    fn of(picture: &Picture, ui: bool) -> Self {
+        Self {
+            planes: std::mem::discriminant(&picture.planes),
+            size: (picture.width, picture.height),
+            ui,
+        }
+    }
+}
+
 /// Read-back: an image the composition is drawn into again, and a buffer it is copied to.
 struct Readback {
     image: vk::Image,
@@ -64,7 +83,12 @@ pub struct Presenter {
     /// The UI layer is drawn and blended; a stream with an empty overlay turns it off.
     ui_on: bool,
     slot: Arc<VideoSlot>,
+    /// The slot's arrival times, drained at each take.
+    arrivals: Vec<Instant>,
     current: Option<Arc<Picture>>,
+    /// What the last frame composed, and each command buffer slot's last frame.
+    shape: Option<Shape>,
+    shapes: [Option<Shape>; FRAMES],
     stream: Option<Fit>,
     last_present: Option<Instant>,
     readback: Option<Readback>,
@@ -182,7 +206,10 @@ impl Presenter {
             ui,
             ui_on: true,
             slot,
+            arrivals: Vec::with_capacity(64),
             current: None,
+            shape: None,
+            shapes: [None; FRAMES],
             stream: None,
             last_present: None,
             readback: None,
@@ -219,12 +246,13 @@ impl Presenter {
 
     /// Swaps the output for one matching the window now, and everything drawn against it. A
     /// new extent also rebuilds the UI layer at that size, and the late take forgets its GPU
-    /// readings. A failed rebuild leaves the presenter stale, and the next frame tries again.
+    /// readings and its limit. A failed rebuild leaves the presenter stale, and the next frame
+    /// tries again.
     // TODO(verify): that NVK's WSI lets a vi surface be destroyed and made again on the same NWindow.
     fn rebuild(&mut self) -> Result<()> {
         self.wait_idle();
         self.stale = true;
-        self.pace.reset_gpu();
+        self.pace.reset_take();
         let dev = self.dev.clone();
         // SAFETY: the device is idle; every handle below was created by this presenter, and
         // each destroy here is a no-op when a failed rebuild already ran it.
@@ -549,7 +577,8 @@ impl Display for Presenter {
             .map_err(|e| anyhow!("wait_for_fences: {e}"))?;
         self.frames[f].in_use = None;
         let gpu_us = self.timer.as_ref().and_then(|t| t.read(&self.dev, f));
-        if let Some(us) = gpu_us {
+        // The late take budgets on frames that composed what the frames compose now.
+        if let Some(us) = gpu_us.filter(|_| self.shape.is_some() && self.shapes[f] == self.shape) {
             self.pace.note_gpu(us);
         }
         if self.stale {
@@ -577,16 +606,20 @@ impl Display for Presenter {
             gpu_us,
             ..FrameReport::default()
         };
+        let mut latches = None;
         if self.stream.is_some() {
             // The frame latches at the vblank after the one waited for. Without one, or after an
             // acquire that blocked, at the vblank a refresh from here.
             let latch = match vblank.filter(|_| quick) {
                 Some(at) => {
+                    let latency = self.slot.drain_arrivals(&mut self.arrivals);
+                    self.pace.arrived(at, period, &self.arrivals, latency);
                     self.pace.take(at, period);
                     at + period
                 }
                 None => Instant::now() + period,
             };
+            latches = Some(latch);
             if let Some(picture) = self.slot.take(latch) {
                 if let Some(turn) = picture.turn {
                     self.dev.vkd.queue_lock.begin_present_turn(turn);
@@ -600,6 +633,15 @@ impl Display for Presenter {
             report.overflow = drops.overflow;
         }
         self.frames[f].in_use = self.current.clone();
+        let shape = self
+            .stream
+            .and(self.current.as_deref())
+            .map(|p| Shape::of(p, self.ui_on));
+        if shape != self.shape {
+            self.shape = shape;
+            self.pace.reset_gpu();
+        }
+        self.shapes[f] = shape;
         let sets = self.frames[f].sets;
 
         // SAFETY: the command buffer is not in flight (fence waited) and its pool allows reset;
@@ -670,8 +712,8 @@ impl Display for Presenter {
             tracing::info!("{line}");
         }
         if report.new_picture {
-            if let Some(p) = &self.current {
-                note_displayed(p);
+            if let (Some(p), Some(latch)) = (&self.current, latches) {
+                note_displayed(p, latch);
             }
         }
         self.frame = (f + 1) % FRAMES;
@@ -681,7 +723,7 @@ impl Display for Presenter {
     fn set_stream(&mut self, on: bool, fit: Fit) {
         self.stream = on.then_some(fit);
         self.pace.set_streaming(on);
-        self.pace.reset_gpu();
+        self.pace.reset_take();
         if !on {
             self.slot.clear();
             self.current = None;
@@ -761,15 +803,18 @@ impl Display for Presenter {
     }
 }
 
-/// The overlay's display stage: decoded → handed to scan-out, on the session's HUD, and the
-/// capture-to-glass time the audio's A/V sync compares against.
-fn note_displayed(picture: &Picture) {
+/// The overlay's display stage on the session's HUD, and the capture-to-glass time the audio's
+/// A/V sync compares against. The picture reaches the glass at `latch`, the vblank its frame
+/// latches at: a present early in the refresh waits the longer for the same vblank.
+fn note_displayed(picture: &Picture, latch: Instant) {
     let now = u64::try_from(punktfunk_core::client::now_realtime_ns()).unwrap_or(0);
+    let wait = latch.saturating_duration_since(Instant::now());
+    let glass = now.saturating_add(u64::try_from(wait.as_nanos()).unwrap_or(0));
     if let Some(hud) = &picture.hud {
-        hud.note_displayed(picture.pts_ns, picture.decoded_ns, now, now);
+        hud.note_displayed(picture.pts_ns, picture.decoded_ns, now, glass);
     }
     if let Some(e2e) = &picture.e2e {
-        e2e.note(picture.pts_ns, now);
+        e2e.note(picture.pts_ns, glass);
     }
 }
 
