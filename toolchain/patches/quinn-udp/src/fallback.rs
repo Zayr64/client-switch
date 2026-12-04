@@ -80,7 +80,7 @@ impl UdpSocketState {
             match recv_batch(&socket, bufs, meta, &self.full_slots) {
                 Ok(n) => {
                     if self.batched.swap(BATCH_ON, Ordering::Relaxed) == BATCH_UNKNOWN {
-                        crate::log::info!("recvmmsg: up to {} datagrams a call, {n} in the first", batch_cap());
+                        crate::log::info!("recvmmsg: up to {BATCH_SIZE} datagrams a call, {n} in the first");
                     }
                     return Ok(n);
                 }
@@ -181,7 +181,7 @@ fn recv_batch(
     full_slots: &AtomicBool,
 ) -> io::Result<usize> {
     use std::os::unix::io::AsRawFd;
-    let n = bufs.len().min(meta.len()).min(batch_cap());
+    let n = bufs.len().min(meta.len()).min(BATCH_SIZE);
     let cap = if full_slots.load(Ordering::Relaxed) || full_slots_forced() {
         usize::MAX
     } else {
@@ -287,22 +287,6 @@ const SLOT_BYTES: usize = 2048;
 fn full_slots_forced() -> bool {
     static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FORCED.get_or_init(|| std::path::Path::new("sdmc:/switch/punktfunk/recv-cheio").exists())
-}
-
-/// The most datagrams one `recvmmsg` takes. The socket service serves one request at a time, so
-/// a send waits for the receive call in flight, and a call's time grows with its datagrams.
-/// `sdmc:/switch/punktfunk/lote` holding a whole number from 1 to [`BATCH_SIZE`] sets it for an
-/// A/B of that wait. Read once.
-#[cfg(target_os = "horizon")]
-fn batch_cap() -> usize {
-    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::fs::read_to_string("sdmc:/switch/punktfunk/lote")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|n| (1..=BATCH_SIZE).contains(n))
-            .unwrap_or(BATCH_SIZE)
-    })
 }
 
 /// How long a hard `recvmmsg` error holds its caller.
