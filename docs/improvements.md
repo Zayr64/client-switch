@@ -327,11 +327,12 @@ datagrams buy.
 
 ### What a datagram costs: the instruments
 
-**Known** (NOTES, 2026-11-29 and 2026-12-01). A received datagram costs the system 284
+**Known** (NOTES, 2026-11-29 to 2026-12-03). A received datagram costs the system 284
 microseconds at 1020 MHz and about 165 at 1785 MHz. The socket service's read is 70 of it, the
-same over loopback; the rest is the system's path from the Wi-Fi chip to the socket. It is a
-cost for each datagram, not each byte: 62 microseconds for 64 bytes, 105 for 8,000. One call
-for 32 saves nothing. A megabyte through a stream socket costs 8 ms where datagrams cost 100.
+same over loopback; the rest is the system's path from the network to the socket, whatever the
+link: 266 microseconds wired through the dock against 294 on Wi-Fi. Over loopback it is a cost
+for each datagram, not each byte: 62 microseconds for 64 bytes, 105 for 8,000. One call for 32
+saves nothing. A megabyte through a stream socket costs 8 ms where datagrams cost 100.
 
 The title is not the cost. Its threads use 17% of one core, and the graphics driver with every
 other service takes 10% of the window.
@@ -341,16 +342,13 @@ ms at 16 Mb/s. Fewer datagrams a frame is the one lever on it, and a faster CPU 
 cost.
 
 The socket service serves one request at a time, so a send waits for the receive call in
-flight: 1.1 to 2.8 ms a send, 0.71 of the call's time.
+flight: 1.1 to 2.8 ms a send, 0.71 of the call's time. A batch of 4 instead of 32 halved that
+wait and cost more than it saved: 362 microseconds a datagram against 294, and a bring-up ramp
+that proved 24 to 35 Mb/s against 53. The batch stays at 32.
 
-**Not known:** how much of the system's path is Wi-Fi's own, which a wired adapter in the dock
-would show, and whether that path costs less for one large datagram than for the packets it
-arrives in.
-
-**A batch for the A/B.** A file `lote` in `/switch/punktfunk/` holding a whole number from 1
-to 32 caps the datagrams one receive call takes. A call's time grows with its datagrams, so a
-smaller batch should shorten the wait of each send; a call costs 154 microseconds of its own,
-which more calls pay more often.
+**Not known:** whether the system's path costs one datagram's worth for a datagram the network
+carries in several IP fragments, or one for each fragment. Over loopback no datagram is
+fragmented.
 
 **The instruments**, all log only:
 
@@ -374,11 +372,6 @@ which more calls pay more often.
 | A loopback datagram far under 390 | the Wi-Fi path, or the wait for core 3; `system calls` says how much the GPU, NVDEC and the rest ask of that core |
 | `empty` near the datagram's cost | the request itself is dear, whatever it carries |
 | A thread near 100% in `threads` | the title's own code is a limit, apart from the system's |
-
-**The test.** Two five-minute streams at stock clocks, the same game with the pad in use: one
-with no marker, one with `lote` holding 4. Read `system calls` for the time of a `sendto` and of
-a `recvmmsg`, and `stats:` for the round trip. The sends should wait about a third as long, with
-the datagram's cost where it was.
 
 **Still open: the slow way back after a hitch** (issue 30, item 4). Read from the code, not
 built. A standing `2+` in `slot[10s]` means pictures held for a due time not yet reached. The due

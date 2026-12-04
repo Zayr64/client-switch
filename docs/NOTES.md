@@ -276,3 +276,26 @@ record their clocks; the numbers below are under that profile unless an item say
     ms under 22 Mb/s, 30 to 31 ms from 22 to 30 and 37 ms above it; the round trip went from
     5.8 to 9.5 ms.
   - Audio: no silent underrun and 13 audible ones over the four sessions.
+- The third latency round, at stock clocks (title at `12ddc89`, 2026-12-03; the logs are on PR
+  38): handheld on Wi-Fi with the receive batch at 32 and at 4, and docked with an Ethernet
+  adapter wired straight to the router, at 720p and then 1080p.
+  - A datagram cost 266 microseconds wired at 720p against 294 on Wi-Fi at the same 1,900 a
+    second, and a send waited 2.6 ms against 2.5.
+  - A batch of 4 took 3.6 datagrams a call against 11.5. A send waited 1.3 ms against 2.5, a
+    datagram cost 362 microseconds against 294, and the bring-up ramp proved 24 to 35 Mb/s
+    against 53, so Automatic ran at 14 Mb/s against 17. The unseen pictures followed the
+    arrivals' band, not the batch: 7 or 8 a window while the band sat 3 ms or more past the
+    take, 112 to 177 while it crossed it.
+  - Wired, 48 frames were lost in 9.3 minutes, 4.9 a minute at 720p and 5.7 at 1080p, with none
+    on Wi-Fi. Each lost 3 to 15 shards with 2 to recover them. The rate held while the host sent
+    each frame at line rate, before the link was measured, and after it paced them at 59 to 77
+    Mb/s. The losses came 0.3 to 45 seconds apart with no period. Each froze the picture for 0
+    to 46 ms.
+  - Docked, composition took 6.3 ms for a 720p picture scaled to the 1080p panel and 5.0 ms for
+    a 1080p picture at GPU 768 MHz. At 1080p Automatic delivered 16.7 Mb/s under its 20 Mb/s
+    ceiling, and the arrivals' band ran 11 to 15 ms wide, so it nearly always crossed the take:
+    60 unseen a window, end to end 34.8 ms p50 and 39.5 p95.
+  - With the title no longer asking for a 320 Mb/s burst, every session opened at 8.3 Mb/s and
+    climbed; the ramps proved 52 to 77 Mb/s.
+  - The graphics driver service took 120 GPU requests a second, 59 to NVDEC and 419 event
+    waits, 0.5%, 3.0% and 1.7% of the window.
