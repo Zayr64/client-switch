@@ -170,11 +170,7 @@ pub fn platform(kind: DisplayKind) -> Result<Platform> {
             });
             #[cfg(feature = "pyrowave")]
             let pyro = pf_nx_vk::PyroLane::new(dev.clone(), slot.clone());
-            let top_clock: fn() -> bool = if marker(NVDEC_TOP_MARKER) {
-                always
-            } else {
-                docked
-            };
+            let top_clock: fn() -> bool = if marker(NVDEC_TOP_MARKER) { always } else { docked };
             let nvdec = crate::video::NxVideo::gpu(dev, slot)
                 .straight(marker(STRAIGHT_MARKER))
                 .in_place(!marker(VIC_MARKER))

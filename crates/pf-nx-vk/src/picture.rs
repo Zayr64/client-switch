@@ -106,11 +106,7 @@ impl VideoSlot {
                 if q.standing_need == STANDING_TAKES {
                     tracing::info!("{}", w.line());
                 } else {
-                    tracing::info!(
-                        "{}; skip at {} of {STANDING_WINDOW}",
-                        w.line(),
-                        q.standing_need
-                    );
+                    tracing::info!("{}; skip at {} of {STANDING_WINDOW}", w.line(), q.standing_need);
                 }
             }
         }
