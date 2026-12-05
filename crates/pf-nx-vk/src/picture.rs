@@ -72,6 +72,12 @@ impl VideoSlot {
         self.lock().set_smoothing(frames);
     }
 
+    /// Skips a standing picture once `need` of the last [`STANDING_WINDOW`] takes left one
+    /// waiting, rather than all of them in a row: the A/B of how often the slot catches up.
+    pub fn set_standing_need(&self, need: u32) {
+        self.lock().standing_need = need.clamp(1, STANDING_WINDOW);
+    }
+
     /// Queues `picture`; under the latency intent it replaces whatever was not taken yet.
     pub fn publish(&self, picture: Picture) {
         let due = picture.due;
@@ -97,7 +103,15 @@ impl VideoSlot {
         let picture = q.take(latch);
         if q.smoothing > 0 {
             if let Some(w) = q.window.close(latch) {
-                tracing::info!("{}", w.line());
+                if q.standing_need == STANDING_TAKES {
+                    tracing::info!("{}", w.line());
+                } else {
+                    tracing::info!(
+                        "{}; skip at {} of {STANDING_WINDOW}",
+                        w.line(),
+                        q.standing_need
+                    );
+                }
             }
         }
         picture
@@ -128,6 +142,11 @@ const SMOOTHING_SLACK: usize = 2;
 /// budget (log of 2026-11-02: one left behind on 571 of 598 takes, no take ever held for a due).
 /// Due times straddling a vblank leave one now and then, never half a second running.
 const STANDING_TAKES: u32 = 30;
+/// Takes the standing rule looks back over. [`STANDING_TAKES`] of them is "in a row"; fewer skip
+/// a picture that stands on most takes but not all, as when arrivals straddle the take.
+pub const STANDING_WINDOW: u32 = 30;
+/// One bit a take in [`STANDING_WINDOW`].
+const STANDING_MASK: u32 = (1 << STANDING_WINDOW) - 1;
 /// The most pictures the slot ever holds.
 const MAX_QUEUED: usize = MAX_SMOOTHING + SMOOTHING_SLACK;
 /// Arrival times the slot keeps between takes; a stall past this many keeps the first.
@@ -224,8 +243,10 @@ struct Queue<T> {
     /// `0`: newest wins.
     smoothing: usize,
     drops: Drops,
-    /// Smoothing only: takes in a row that left a due picture waiting.
+    /// Smoothing only: one bit a take, the newest lowest, set where it left a due picture waiting.
     standing: u32,
+    /// Smoothing only: set bits of `standing` that skip one, out of [`STANDING_WINDOW`].
+    standing_need: u32,
     /// Smoothing only: the takes since the last report.
     window: Window,
     /// When each picture since the presenter last looked reached the slot.
@@ -240,6 +261,7 @@ impl<T> Default for Queue<T> {
             smoothing: 0,
             drops: Drops::default(),
             standing: 0,
+            standing_need: STANDING_TAKES,
             window: Window::default(),
         }
     }
@@ -263,7 +285,8 @@ impl<T> Queue<T> {
     /// Newest wins ignores `due`. Smoothing shows the oldest picture due by `latch` and lets one
     /// more due wait for the next vblank: due times that straddle a vblank then take one refresh
     /// each. A third due is a backlog, and its oldest are dropped so latency stays the budget.
-    /// A second due left waiting [`STANDING_TAKES`] takes running is one too, and is skipped.
+    /// A second due left waiting [`STANDING_TAKES`] takes running is one too, and is skipped
+    /// (`standing_need` of the last [`STANDING_WINDOW`] where the slot was told so).
     /// More waiting than the budget holds means the due times run ahead of the arrivals, and the
     /// oldest goes out early.
     fn take(&mut self, latch: Instant) -> Option<T> {
@@ -284,8 +307,8 @@ impl<T> Queue<T> {
             return None;
         }
         let mut behind = due.saturating_sub(2);
-        self.standing = if due >= 2 { self.standing + 1 } else { 0 };
-        if self.standing >= STANDING_TAKES {
+        self.standing = ((self.standing << 1) | u32::from(due >= 2)) & STANDING_MASK;
+        if due >= 2 && self.standing.count_ones() >= self.standing_need {
             behind = due - 1;
             self.standing = 0;
             self.window.caught_up += 1;
@@ -825,6 +848,39 @@ mod tests {
         assert_eq!(shown[skip], skip as u64 + 1, "one picture skipped");
         assert_eq!(q.items.len(), 0, "nothing stands behind the take after it");
         assert_eq!((q.drops.replaced, q.window.caught_up), (1, 1));
+    }
+
+    /// Arrivals that straddle the take leave a picture standing on most takes but never thirty
+    /// in a row: only a smaller need over the window catches up.
+    #[test]
+    fn a_window_need_skips_what_stands_on_most_takes() {
+        let run = |need: Option<u32>| {
+            let t0 = Instant::now();
+            let mut q = Queue::default();
+            q.set_smoothing(1);
+            if let Some(n) = need {
+                q.standing_need = n;
+            }
+            q.push(Some(t0), 0);
+            for i in 1..=120_u64 {
+                // Every fifth picture lands just after its take.
+                let late = i % 5 == 0;
+                if !late {
+                    q.push(Some(ms(t0, i * 16)), i);
+                }
+                q.take(ms(t0, i * 16 + 1));
+                if late {
+                    q.push(Some(ms(t0, i * 16)), i);
+                }
+            }
+            (q.window.caught_up, q.drops.replaced)
+        };
+        assert_eq!(run(None), (0, 0), "never thirty in a row");
+        let (caught_up, replaced) = run(Some(20));
+        assert!(caught_up >= 3, "twenty of thirty catches up: {caught_up}");
+        assert_eq!(replaced, caught_up, "one picture each");
+        let in_a_row = run(Some(STANDING_TAKES));
+        assert_eq!(in_a_row, (0, 0), "thirty of thirty is the rule in a row");
     }
 
     #[test]
