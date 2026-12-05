@@ -37,6 +37,13 @@ const FIXED_MARKER: &str = "espera-fixa";
 /// A file of this name holds a handheld GPU level in MHz, 384 or 460: the title asks the system
 /// for that configuration, for the A/B against the level a title gets unasked.
 const GPU_LEVEL_MARKER: &str = "nivel-gpu";
+/// A file of this name holds how many of the last 30 takes, 1 to 30, must leave a picture
+/// waiting before the smoothing slot skips one; without it, all 30 in a row. For the A/B of how
+/// often a standing picture is caught up.
+const SKIP_MARKER: &str = "pulo-fila";
+/// A file of this name holds NVDEC at its top clock handheld too, as docked does, for the A/B of
+/// decode time against battery.
+const NVDEC_TOP_MARKER: &str = "nvdec-max";
 
 /// The Mesa pin NVK was built from, for the log and the About screen.
 const MESA_PIN: &str = match option_env!("PF_MESA_PIN") {
@@ -72,6 +79,19 @@ fn operation_mode() -> OperationMode {
 /// On mains power: NVDEC may hold its top clock. Handheld keeps nvtegra's scaling.
 fn docked() -> bool {
     applet::operation_mode() == applet::OperationMode::Docked
+}
+
+/// NVDEC at its top clock in every mode: [`NVDEC_TOP_MARKER`].
+fn always() -> bool {
+    true
+}
+
+/// The whole number a marker file holds, if it is there and holds one in `range`.
+fn marker_number(name: &str, range: std::ops::RangeInclusive<u32>) -> Option<u32> {
+    std::fs::read_to_string(Path::new(DATA_DIR).join(name))
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|n| range.contains(n))
 }
 
 /// The stream and swapchain size each mode calls for (plan D11).
@@ -128,6 +148,10 @@ pub fn platform(kind: DisplayKind) -> Result<Platform> {
             };
             let dev = Arc::new(GpuDevice::new(nvk::entry(), target).context("bring up the GPU")?);
             let slot = Arc::new(VideoSlot::default());
+            // The slot's window line names the need while it differs from the rule in a row.
+            if let Some(need) = marker_number(SKIP_MARKER, 1..=pf_nx_vk::STANDING_WINDOW) {
+                slot.set_standing_need(need);
+            }
             let mut presenter = Presenter::new(dev.clone(), slot.clone()).context("bring up the display")?;
             let gpu = format!("NVK {MESA_PIN} ({})", dev.name);
             let ui = presenter.ui();
@@ -146,10 +170,11 @@ pub fn platform(kind: DisplayKind) -> Result<Platform> {
             });
             #[cfg(feature = "pyrowave")]
             let pyro = pf_nx_vk::PyroLane::new(dev.clone(), slot.clone());
+            let top_clock: fn() -> bool = if marker(NVDEC_TOP_MARKER) { always } else { docked };
             let nvdec = crate::video::NxVideo::gpu(dev, slot)
                 .straight(marker(STRAIGHT_MARKER))
                 .in_place(!marker(VIC_MARKER))
-                .top_clock(docked);
+                .top_clock(top_clock);
             #[cfg(feature = "pyrowave")]
             let video: Arc<dyn VideoDecoders> = Arc::new(pyro::WithPyro::new(nvdec, pyro));
             #[cfg(not(feature = "pyrowave"))]

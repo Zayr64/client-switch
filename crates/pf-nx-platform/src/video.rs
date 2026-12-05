@@ -132,6 +132,14 @@ impl VideoDecoders for NxVideo {
                 _ => "VIC then copy",
             }
         );
+        tracing::info!(
+            "{DECODER}: top clock {} at the open",
+            if (self.top_clock)() {
+                "held"
+            } else {
+                "left to nvtegra's scaling"
+            }
+        );
         let started = Instant::now();
         Ok(Box::new(NxSink {
             lane: Mutex::new(Lane {
